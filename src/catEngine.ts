@@ -39,6 +39,28 @@ import { computeBodySpotTransform, computeDesktop2DViewportTransform } from './c
 import { drawGoldenCrown2D } from './fishing2dCrown';
 import { drawSantaHat2D } from './knitting2dSantaHat';
 import { PlazaSprite2DRenderer } from './plazaSprite2dRenderer';
+import { TailMotion2D } from './tailMotion2d';
+
+/** 2D の寝姿。tilt=頭の傾き(rad, side 倍)、lean=上体の横倒れ(px, side 倍)、sink=沈み込み(px)、
+ *  nod=座ったままのこっくり(px)、tail*=丸めた尻尾の位置(尻尾の付け根から px) */
+type SleepPoseKind = 'loaf' | 'faceDown' | 'lean' | 'curl' | 'sitNod';
+const SLEEP_POSES: Record<
+  SleepPoseKind,
+  { tilt: number; lean: number; sink: number; nod: number; tailEndX: number; tailEndY: number; tailCp2X: number; tailCp2Y: number }
+> = {
+  loaf: { tilt: 0.08, lean: 0, sink: 16.5, nod: 0, tailEndX: 26, tailEndY: 26, tailCp2X: 54, tailCp2Y: 28 }, // 香箱座り
+  faceDown: { tilt: 0.06, lean: 0, sink: 50, nod: 0, tailEndX: 20, tailEndY: 30, tailCp2X: 50, tailCp2Y: 32 }, // 顔を伏せて突っ伏す
+  lean: { tilt: 0.48, lean: 36, sink: 16, nod: 0, tailEndX: 34, tailEndY: 22, tailCp2X: 58, tailCp2Y: 24 }, // 首をかしげて寄りかかる
+  curl: { tilt: 0.3, lean: 18, sink: 36, nod: 0, tailEndX: -30, tailEndY: 36, tailCp2X: 30, tailCp2Y: 44 }, // 丸くなって尻尾を前に巻く
+  sitNod: { tilt: 0.16, lean: 4, sink: 4, nod: 12, tailEndX: 40, tailEndY: 18, tailCp2X: 56, tailCp2Y: 20 }, // 座ったままこっくり
+};
+const SLEEP_POSE_WEIGHTS: Array<[SleepPoseKind, number]> = [
+  ['loaf', 30],
+  ['faceDown', 18],
+  ['lean', 20],
+  ['curl', 20],
+  ['sitNod', 12],
+];
 import type { Sprite2DPeripheralTheme, Sprite2DSpec } from './wardrobeTypes';
 
 export const LOGICAL_W = 420;
@@ -2353,6 +2375,26 @@ export class KuroCatEngine {
   private tailYowlAmount = 0;
   private tailYowlWidth = 1;
   private liveTailCurvePts: Vec2[] = [];
+  // 本物の猫らしい不定期な尻尾モーション（9種類をランダムに切替）
+  private tailMotion = new TailMotion2D();
+  // 寝姿（複数種類・ときどき寝返り）と、起床時のあくび→伸び
+  private sleepPose: SleepPoseKind = 'loaf';
+  private sleepPoseSide: -1 | 1 = 1;
+  private sleepPoseWasAsleep = false;
+  private nextSleepPoseChangeAt = 0;
+  private sleepPoseTilt = SLEEP_POSES.loaf.tilt;
+  private sleepPoseLean = 0;
+  private sleepPoseSink = SLEEP_POSES.loaf.sink;
+  private sleepPoseNod = 0;
+  private sleepPoseTailEndX = SLEEP_POSES.loaf.tailEndX;
+  private sleepPoseTailEndY = SLEEP_POSES.loaf.tailEndY;
+  private sleepPoseTailCp2X = SLEEP_POSES.loaf.tailCp2X;
+  private sleepPoseTailCp2Y = SLEEP_POSES.loaf.tailCp2Y;
+  private wakeRoutineAt = -10000;
+  private wakeRoutineActive = false;
+  private forcedSleepPose: SleepPoseKind | null = null;
+  private sleepPoseMoving = false;
+  private forcedWakeMood: 'grumpy' | 'yawn' | null = null;
 
   // Screen-edge peek mode (cat hides keyboard & torso off-edge, peeking ONLY its head & gripping paws!)
   private peekEdge: PeekEdge = 'none';
@@ -2877,6 +2919,9 @@ export class KuroCatEngine {
       this.tailRecoil > 0.02 ||
       this.tailGlanceAmount > 0.02 ||
       this.tailYowlAmount > 0.02 ||
+      this.tailMotion.isMoving ||
+      this.wakeRoutineActive ||
+      this.sleepPoseMoving ||
       this.treatActive ||
       Boolean(this.fishing2dHook) ||
       this.treatPopScale > 0.01 ||
@@ -3184,6 +3229,98 @@ export class KuroCatEngine {
     this.lastPokeAt = now;
   }
 
+  /** メニュー: 尻尾モーションをすぐ再生 */
+  public triggerTailMotion(kind: string): void {
+    if (this.asleep) this.triggerWakeDemo();
+    this.wakeAction(performance.now());
+    this.tailMotion.force(kind);
+  }
+
+  /** メニュー: 指定の寝姿で眠る（眠っていればその寝姿へ寝返り） */
+  public triggerSleepPose(kind: string): void {
+    const k = (Object.keys(SLEEP_POSES) as SleepPoseKind[]).find((p) => p.toLowerCase() === kind.toLowerCase());
+    if (!k) return;
+    if (this.asleep) {
+      this.wakeAction(performance.now());
+      this.sleepPose = k;
+      this.sleepPoseSide = Math.random() < 0.5 ? -1 : 1;
+      this.nextSleepPoseChangeAt = performance.now() + 40_000 + Math.random() * 50_000;
+    } else {
+      this.forcedSleepPose = k;
+      this.triggerSleepDemo();
+    }
+  }
+
+  /** メニュー: 熟睡状態から起こして、あくび→伸び か 起床不機嫌 を再生 */
+  public triggerWakeRoutine(grumpy: boolean): void {
+    const now = performance.now();
+    this.idleAct = null;
+    this.isCross = false;
+    this.crossCooldownUntil = -10000;
+    this.petEnergy = 0;
+    this.asleep = true;
+    this.sleepAmount = 1;
+    this.sleepPoseWasAsleep = true;
+    this.forcedWakeMood = grumpy ? 'grumpy' : 'yawn';
+    this.wakeCat(now, grumpy ? 'abrupt' : 'gentle', false);
+  }
+
+  /** 寝姿の選択と寝返り。眠りに入った瞬間に1つ選び、40〜90秒ごとに別の寝姿へゆっくり移る */
+  private updateSleepPose(now: number, dt: number): void {
+    const pick = (): void => {
+      const pool = SLEEP_POSE_WEIGHTS.filter(([k]) => k !== this.sleepPose);
+      const total = pool.reduce((acc, [, w]) => acc + w, 0);
+      let r = Math.random() * total;
+      let next = pool[0][0];
+      for (const [k, w] of pool) {
+        r -= w;
+        if (r <= 0) {
+          next = k;
+          break;
+        }
+      }
+      this.sleepPose = next;
+      this.sleepPoseSide = Math.random() < 0.5 ? -1 : 1;
+      this.nextSleepPoseChangeAt = now + 40_000 + Math.random() * 50_000;
+    };
+    if (this.asleep && !this.sleepPoseWasAsleep) {
+      pick();
+      if (this.forcedSleepPose) {
+        this.sleepPose = this.forcedSleepPose;
+        this.forcedSleepPose = null;
+      }
+      // 眠り始めは目標へ即座に合わせる（sleepAmount が 0 から上がるので見た目は滑らか）
+      const p = SLEEP_POSES[this.sleepPose];
+      this.sleepPoseTilt = p.tilt * this.sleepPoseSide;
+      this.sleepPoseLean = p.lean * this.sleepPoseSide;
+      this.sleepPoseSink = p.sink;
+      this.sleepPoseTailEndX = p.tailEndX;
+      this.sleepPoseTailEndY = p.tailEndY;
+      this.sleepPoseTailCp2X = p.tailCp2X;
+      this.sleepPoseTailCp2Y = p.tailCp2Y;
+    } else if (this.asleep && this.sleepAmount > 0.95 && now >= this.nextSleepPoseChangeAt) {
+      pick(); // 寝返り
+    }
+    this.sleepPoseWasAsleep = this.asleep;
+
+    const p = SLEEP_POSES[this.sleepPose];
+    const k = 1 - Math.exp(-1.6 * dt); // 寝返りは約1.5秒かけてゆっくり
+    this.sleepPoseTilt += (p.tilt * this.sleepPoseSide - this.sleepPoseTilt) * k;
+    this.sleepPoseLean += (p.lean * this.sleepPoseSide - this.sleepPoseLean) * k;
+    this.sleepPoseSink += (p.sink - this.sleepPoseSink) * k;
+    this.sleepPoseTailEndX += (p.tailEndX - this.sleepPoseTailEndX) * k;
+    this.sleepPoseTailEndY += (p.tailEndY - this.sleepPoseTailEndY) * k;
+    this.sleepPoseTailCp2X += (p.tailCp2X - this.sleepPoseTailCp2X) * k;
+    this.sleepPoseTailCp2Y += (p.tailCp2Y - this.sleepPoseTailCp2Y) * k;
+    // 寝返り中は描画を止めない（省電力の間引きでカクつかないように）
+    this.sleepPoseMoving =
+      Math.abs(p.tilt * this.sleepPoseSide - this.sleepPoseTilt) > 0.01 ||
+      Math.abs(p.lean * this.sleepPoseSide - this.sleepPoseLean) > 0.5 ||
+      Math.abs(p.sink - this.sleepPoseSink) > 0.5;
+    // 座ったまま寝るときの、ゆっくりした「こっくり」
+    this.sleepPoseNod = p.nod > 0 ? p.nod * (0.5 + 0.5 * Math.sin(now / 1000 * 1.25)) : this.sleepPoseNod * (1 - k);
+  }
+
   private wakeCat(
     now = performance.now(),
     mode: 'gentle' | 'abrupt' = 'gentle',
@@ -3191,6 +3328,15 @@ export class KuroCatEngine {
   ): void {
     const wasAsleep = this.asleep;
     const recentlyWoken = wasAsleep || this.sleepAmount >= 0.45 || now - this.wakeAt < 1200;
+    // 不意に起こされたときは 50% で元の不機嫌、50% であくび→伸び。そっと起こされたときは常にあくび→伸び
+    const grumpyWake = this.forcedWakeMood
+      ? this.forcedWakeMood === 'grumpy'
+      : mode === 'abrupt' && Math.random() < 0.5;
+    this.forcedWakeMood = null;
+    if (wasAsleep && this.sleepAmount > 0.5 && !this.isAnimeSprite2DBreed() && !grumpyWake) {
+      this.wakeRoutineActive = true;
+      this.wakeRoutineAt = now; // 起きたらすぐにあくび
+    }
     if (highActivity || recentlyWoken) {
       this.wakeAction(now);
     } else {
@@ -3208,7 +3354,7 @@ export class KuroCatEngine {
     this.nextIdleActAt = now + 4200 + Math.random() * 4200;
 
     if (
-      mode === 'abrupt' &&
+      grumpyWake &&
       recentlyWoken &&
       !this.isAnimeSprite2DBreed() &&
       !this.privacyMode &&
@@ -3568,9 +3714,11 @@ export class KuroCatEngine {
     const peekCalm = 1 - Math.max(0, Math.min(1, this.peekAmount));
     const leanX =
       (this.spineLean * leanAmp + this.typingSway * 25 + this.strikeRock * 10) * shearCurve * peekCalm +
-      scruffSwingX;
+      scruffSwingX +
+      this.sleepAmount * this.sleepPoseLean * shearCurve;
     const swayDipY = Math.abs(this.typingSway) * 4.0 * shearCurve;
-    const sleepSinkY = this.sleepAmount * 16.5 * shearCurve;
+    const sleepSinkY =
+      this.sleepAmount * (this.sleepPoseSink + this.sleepPoseNod) * shearCurve;
     const squashDipY = this.squashSpring.x * 6.5 * shearCurve;
     const dozeDropY = this.dozeNod * 15.5 * shearCurve;
     const yawnLiftY = -(this.yawnAmount * 6.5 + this.tailYowlAmount * 3.8) * shearCurve;
@@ -4583,6 +4731,7 @@ export class KuroCatEngine {
     const wantSleep = isCatMode && this.asleep && !this.agentThinking && !this.privacyMode && !scruffWanted ? 1 : 0;
     this.sleepAmount += (wantSleep - this.sleepAmount) * (1 - Math.exp(-(wantSleep ? 1.5 : 6.5) * dt));
     if (this.sleepAmount < 0.002 && !wantSleep) this.sleepAmount = 0;
+    this.updateSleepPose(now, dt);
 
     // Phase-integrated breath & tail drift oscillators: varying frequency smoothly NEVER chirps or jitters after long uptime!
     const breathFreq = 2.1 - this.sleepAmount * 0.95;
@@ -4860,6 +5009,29 @@ export class KuroCatEngine {
       this.kneadPhase += dt * 4.4;
     }
 
+    // 起床ルーチン: あくび(0〜2.4秒) → 伸び(2.0〜4.8秒)。不機嫌の間は待ち、タイピング中は伸びを省く
+    if (this.wakeRoutineActive) {
+      if (this.asleep || scruffWanted || this.privacyMode || this.treatActive || fishing2dLocked) {
+        this.wakeRoutineActive = false;
+      } else if (this.isCross || act) {
+        this.wakeRoutineAt = Math.max(this.wakeRoutineAt, now + 400);
+      } else if (now >= this.wakeRoutineAt) {
+        const e = (now - this.wakeRoutineAt) / 1000;
+        const yu = e / 2.4;
+        if (yu < 1) {
+          targetYawn = Math.max(targetYawn, smoothstep(0.06, 0.34, yu) * (1 - smoothstep(0.68, 0.94, yu)));
+        }
+        const su = (e - 2.0) / 2.8;
+        if (su >= 0 && su < 1 && !isTypingRecently) {
+          targetStretch = Math.max(targetStretch, smoothstep(0.06, 0.28, su) * (1 - smoothstep(0.74, 0.96, su)));
+        }
+        if (e > 4.8 || (isTypingRecently && e > 2.4)) {
+          this.wakeRoutineActive = false;
+          this.yawnDoneThisIdle = true;
+        }
+      }
+    }
+
     const vigLerp = 1 - Math.exp(-12 * dt);
     this.dozeLidClose += (targetDozeLid - this.dozeLidClose) * vigLerp;
     this.dozeNod += (targetDozeNod - this.dozeNod) * (1 - Math.exp(-9 * dt));
@@ -4975,7 +5147,7 @@ export class KuroCatEngine {
     const fidgetTilt = act && act.kind === 'tilt' ? act.side * 0.19 * actEnv : 0;
     // Continuous smooth head cock when curious (never snaps left/right across dx=0!)
     const curiousCock = curiousClamped * 0.16 * gx;
-    const sleepTilt = this.sleepAmount * 0.08;
+    const sleepTilt = this.sleepAmount * this.sleepPoseTilt;
     const chinSway = this.chinAmount > 0.05 ? Math.sin(this.elapsed * 3.4) * 0.10 * this.chinAmount : 0;
     const scruffTilt = -scruffClamped * this.scruffSwing * 0.16;
     const dizzyPost = this.dizzyAmount * (1 - scruffClamped * 0.55);
@@ -6564,15 +6736,38 @@ export class KuroCatEngine {
     let restEndX = startX + (isBuiltinRagdoll ? 52 : isPlumeTail ? 74 : 70) + gentleDrift * 0.35 + tailFlick * 0.4;
     let restEndY = startY + (isBuiltinRagdoll ? 28 : isPlumeTail ? -22 : -35) + gentleDrift + tailFlick + curiousTwitch;
 
+    // 不定期な尻尾モーション: 眠り・不機嫌・つまみ上げ・つつかれ・伸び・キー叩き中は弱めて止める
+    {
+      const clamp01 = (v: number): number => Math.max(0, Math.min(1, v));
+      const gate =
+        (1 - clamp01(this.sleepAmount)) *
+        (1 - clamp01(this.crossAmount)) *
+        (1 - clamp01(this.scruffAmount)) *
+        (1 - clamp01(this.tailRecoil)) *
+        (1 - clamp01(this.stretchAmount)) *
+        (1 - clamp01(this.catTail.reach)) *
+        (this.privacyMode ? 0 : 1);
+      this.tailMotion.update(now, gate);
+      const m1 = this.tailMotion.offset(0.34);
+      const m2 = this.tailMotion.offset(0.67);
+      const m3 = this.tailMotion.offset(1);
+      restCp1X += m1.x;
+      restCp1Y += m1.y;
+      restCp2X += m2.x;
+      restCp2Y += m2.y;
+      restEndX += m3.x;
+      restEndY += m3.y;
+    }
+
     // Sleepy cozy curl: tucks low and forward beside the cat's hip
     if (this.sleepAmount > 0.01) {
       const sl = this.sleepAmount;
       const slCp1X = startX + 42;
       const slCp1Y = startY + 14;
-      const slCp2X = startX + 54;
-      const slCp2Y = startY + 28;
-      const slEndX = startX + 26;
-      const slEndY = startY + 26;
+      const slCp2X = startX + this.sleepPoseTailCp2X;
+      const slCp2Y = startY + this.sleepPoseTailCp2Y;
+      const slEndX = startX + this.sleepPoseTailEndX;
+      const slEndY = startY + this.sleepPoseTailEndY;
       restCp1X += (slCp1X - restCp1X) * sl;
       restCp1Y += (slCp1Y - restCp1Y) * sl;
       restCp2X += (slCp2X - restCp2X) * sl;

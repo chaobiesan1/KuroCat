@@ -2790,6 +2790,8 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       attachEngine2DAfterRender(created);
       lastTreatFedCount2d = 0;
       engine = created;
+      // 開発時のみ: ブラウザから動作確認できるよう 2D エンジンを公開
+      if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__kuroEngine2d = created;
       syncEngine2DState();
       return created;
     })
