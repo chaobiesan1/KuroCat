@@ -3328,11 +3328,14 @@ export class KuroCatEngine {
   ): void {
     const wasAsleep = this.asleep;
     const recentlyWoken = wasAsleep || this.sleepAmount >= 0.45 || now - this.wakeAt < 1200;
-    // 不意に起こされたときは 50% で元の不機嫌、50% であくび→伸び。そっと起こされたときは常にあくび→伸び
-    const grumpyWake = this.forcedWakeMood
-      ? this.forcedWakeMood === 'grumpy'
-      : mode === 'abrupt' && Math.random() < 0.5;
+    // 起床時の不機嫌は自動では出さない（メニューの「起床不機嫌」ボタンのときだけ）。起きたら毎回あくび→伸び
+    const grumpyWake = this.forcedWakeMood === 'grumpy';
     this.forcedWakeMood = null;
+    if (wasAsleep && !grumpyWake) {
+      // 起きてから 6 秒間は、キー連打でも怒らない
+      this.annoy = 0;
+      this.crossCooldownUntil = Math.max(this.crossCooldownUntil, now + 6000);
+    }
     if (wasAsleep && this.sleepAmount > 0.5 && !this.isAnimeSprite2DBreed() && !grumpyWake) {
       this.wakeRoutineActive = true;
       this.wakeRoutineAt = now; // 起きたらすぐにあくび
