@@ -45,6 +45,10 @@ export interface PetInteractionTarget {
   triggerSleepDemo(): void;
   triggerCuriousDemo(duration?: number): void;
   triggerWakeDemo(): void;
+  /** 2D のみ: 尻尾モーション / 寝姿 / 起床ルーチンを直接再生 */
+  triggerTailMotion?(kind: string): void;
+  triggerSleepPose?(kind: string): void;
+  triggerWakeRoutine?(grumpy: boolean): void;
   applyRemotePet(zone: 'head' | 'chin', petX?: number): void;
   applyRemoteTap(zone: PetTapZone): void;
   callCatByName?(): void;
@@ -62,7 +66,20 @@ export function applyPetInteraction(
     case 'emotion': {
       const durMs = ev.durationMs ?? 2800;
       const dur = is3d ? durMs / 1000 : durMs;
-      switch (String(ev.emotion || '').toLowerCase()) {
+      const emo = String(ev.emotion || '').toLowerCase();
+      if (emo.startsWith('tail:')) {
+        target.triggerTailMotion?.(emo.slice(5));
+        break;
+      }
+      if (emo.startsWith('sleeppose:')) {
+        target.triggerSleepPose?.(emo.slice(10));
+        break;
+      }
+      if (emo.startsWith('wakeroutine:')) {
+        target.triggerWakeRoutine?.(emo.slice(12) === 'grumpy');
+        break;
+      }
+      switch (emo) {
         case 'happy':
         case 'pet':
           target.triggerHappyDemo(dur);

@@ -3771,6 +3771,16 @@ async fn broadcast_pet_interaction(
 
 #[tauri::command]
 async fn trigger_pet_emotion(app: AppHandle, emotion: String) {
+    // 2D 尻尾・寝姿・起床のテスト用アクション（tail:xxx / sleeppose:xxx / wakeroutine:xxx）はそのまま渡す
+    let raw = emotion.trim().to_ascii_lowercase();
+    if ["tail:", "sleeppose:", "wakeroutine:"].iter().any(|p| raw.starts_with(p))
+        && raw.len() <= 40
+        && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == ':')
+    {
+        let payload = serde_json::json!({ "kind": "emotion", "emotion": raw, "source": "menu" });
+        let _ = app.emit("kuro-pet-interaction", payload);
+        return;
+    }
     let clean = match emotion.trim().to_ascii_lowercase().as_str() {
         "happy" | "pet" => "happy",
         "angry" | "cross" => "angry",
