@@ -1,5 +1,5 @@
 // 2D 尻尾の「本物の猫らしい」不定期モーション。
-// 9種類の動きをランダムな間隔・強さで切り替え、根元→先端へ遅れて伝わる波で振る。
+// 複数の動きをランダムな間隔・強さで切り替え、根元→先端へ遅れて伝わる波で振る。
 
 export type TailMotionKind =
   | 'sweep' // ゆったり大きく左右に振る
@@ -10,6 +10,10 @@ export type TailMotionKind =
   | 'curl' // 先端をくるっと持ち上げて「？」の形で止める
   | 'tap' // 尻尾を下ろしてトントン叩く
   | 'lowSway' // 低く下げてゆるく揺らす（リラックス）
+  | 'hook' // 立てて先端を手前に折る
+  | 'pendulum' // 横へゆっくり払う
+  | 'ripple' // S 字のしなりを先まで送る
+  | 'tuck' // 足元へ引き寄せる
   | 'still'; // 一瞬ピタッと止まる
 
 interface ActiveMotion {
@@ -23,7 +27,11 @@ interface ActiveMotion {
 }
 
 const WEIGHTS: Array<[TailMotionKind, number]> = [
-  ['sweep', 22],
+  ['hook', 14],
+  ['pendulum', 16],
+  ['ripple', 12],
+  ['tuck', 10],
+  ['sweep', 18],
   ['swish', 18],
   ['flick', 18],
   ['curl', 10],
@@ -54,6 +62,14 @@ function pickKind(prev: TailMotionKind | null): TailMotionKind {
 function makeMotion(kind: TailMotionKind, t: number): ActiveMotion {
   const dir: 1 | -1 = Math.random() < 0.5 ? 1 : -1;
   switch (kind) {
+    case 'hook':
+    case 'tuck':
+      return { kind, t0: t, dur: rand(2.8, 4.6), amp: rand(0.88, 1), period: rand(1.1, 1.6), lag: 0, dir };
+    case 'pendulum':
+    case 'ripple': {
+      const period = kind === 'pendulum' ? rand(2.6, 3.6) : rand(1.3, 1.9);
+      return { kind, t0: t, dur: period * rand(1.2, 2.1), amp: rand(0.8, 1), period, lag: 2.6, dir };
+    }
     case 'sweep': {
       const period = rand(1.6, 2.6);
       return { kind, t0: t, dur: period * rand(1, 2.5), amp: rand(14, 22), period, lag: 1.4, dir };
@@ -71,7 +87,7 @@ function makeMotion(kind: TailMotionKind, t: number): ActiveMotion {
       return { kind, t0: t, dur: period * Math.ceil(rand(0.01, 3)), amp: rand(9, 14), period, lag: 0, dir };
     }
     case 'quiver':
-      return { kind, t0: t, dur: rand(0.6, 1.2), amp: rand(2.5, 4), period: 1 / rand(11, 15), lag: 0.6, dir };
+      return { kind, t0: t, dur: rand(0.6, 1.2), amp: rand(2.5, 4), period: 1 / rand(6, 9), lag: 0.6, dir };
     case 'curl':
       return { kind, t0: t, dur: rand(2.0, 3.6), amp: rand(18, 26), period: rand(0.9, 1.3), lag: 0, dir };
     case 'tap': {
@@ -107,7 +123,7 @@ export class TailMotion2D {
       this.prevKind = this.cur.kind;
       this.cur = null;
       // 不定期: 短い間隔が多めで、ときどき長めに休む
-      this.nextAt = this.t + (Math.random() < 0.15 ? rand(3.5, 7) : rand(0.4, 3.0));
+      this.nextAt = this.t + (Math.random() < 0.15 ? rand(2.6, 4.8) : rand(0.25, 1.6));
     }
     if (!this.cur && this.t >= this.nextAt) {
       if (gateTarget > 0.5) {
@@ -116,6 +132,42 @@ export class TailMotion2D {
         this.nextAt = this.t + rand(0.5, 1.5);
       }
     }
+  }
+
+  // Rotate three linked sections instead of pulling the end point away from the hip.
+  // Return the three cubic controls relative to the root, shared by paint and hit testing.
+  shape(): { mix: number; x1: number; y1: number; x2: number; y2: number; x: number; y: number } | null {
+    const m = this.cur;
+    if (!m || this.gate < 0.01) return null;
+    const age = this.t - m.t0;
+    const u = age / m.dur;
+    const ph = age * 2 * Math.PI / m.period;
+    const wave = (delay: number) => Math.sin(ph - delay) * m.dir * m.amp;
+    const mix = smoothstep(0, 0.23, u) * (1 - smoothstep(0.72, 1, u)) * this.gate;
+    let a: number, b: number, c: number;
+    switch (m.kind) {
+      case 'hook':
+        a = -0.24 + 0.14 * wave(0);
+        b = -1.48 + 0.2 * wave(0.6);
+        c = -2.55 + 0.48 * wave(1.3);
+        break;
+      case 'tuck':
+        return { mix, x1: 44, y1: -5, x2: 74, y2: 37, x: 12 + 6 * wave(0.4), y: 37 + 4 * wave(1.1) };
+      case 'pendulum':
+        a = 0.12 + 0.32 * wave(0);
+        b = -0.38 + 0.78 * wave(0.6);
+        c = -0.5 + 1.15 * wave(1.25);
+        break;
+      case 'ripple':
+        a = -0.22 + 0.65 * wave(0);
+        b = -0.55 + 1.08 * wave(m.lag);
+        c = -0.42 + 1.26 * wave(2 * m.lag);
+        break;
+      default: return null;
+    }
+    const x1 = 32 * Math.cos(a), y1 = 32 * Math.sin(a);
+    const x2 = x1 + 38 * Math.cos(b), y2 = y1 + 38 * Math.sin(b);
+    return { mix, x1, y1, x2, y2, x: x2 + 29 * Math.cos(c), y: y2 + 29 * Math.sin(c) };
   }
 
   /** 尻尾上の位置 w（0=根元, 1=先端）での変位 px。y は下が正。 */
@@ -135,15 +187,15 @@ export class TailMotion2D {
       case 'lash': {
         // 根元から遅れて伝わる波。先端ほど大きく、少し遅れる
         const lat = A * w ** 1.3 * Math.sin(ph - w * m.lag) * m.dir;
-        return { x: lat * 0.35, y: lat };
+        return { x: lat * 0.46 - 5 * env * w * w, y: lat * (m.kind === 'lash' ? 1.55 : 1.32) };
       }
       case 'flick': {
         const p = (local % m.period) / m.period;
-        const pulse = Math.sin(Math.PI * p) ** 2;
-        return { x: A * 0.3 * w ** 3 * m.dir, y: -A * pulse * w ** 3 };
+        const pulse = Math.sin(Math.PI * p) ** 2 * Math.sin(2 * Math.PI * p + 0.75);
+        return { x: A * 0.3 * w ** 3 * m.dir, y: -1.65 * A * pulse * w ** 4 * m.dir };
       }
       case 'quiver': {
-        const v = A * w ** 2.5 * Math.sin(ph);
+        const v = A * w ** 2.5 * Math.sin(ph - w * m.lag);
         return { x: v * 0.5, y: v };
       }
       case 'curl': {
@@ -156,7 +208,7 @@ export class TailMotion2D {
         // 下げてから、トン・トンと机を叩く
         const lower = smoothstep(0, 0.15, u) * (1 - smoothstep(0.85, 1, u)) * this.gate;
         const beat = local < 0.25 ? 0 : Math.max(0, Math.sin(((local - 0.25) / m.period) * Math.PI * 2));
-        return { x: m.amp * 0.2 * w ** 2 * lower, y: (m.amp * 0.8 + beat * m.amp * 0.6) * w ** 2 * lower };
+        return { x: -7 * w ** 2 * lower, y: (46 - beat * m.amp * 1.2) * w ** 2 * lower };
       }
       case 'lowSway': {
         const lat = A * 0.5 * w ** 1.3 * Math.sin(ph - w * m.lag) * m.dir;
