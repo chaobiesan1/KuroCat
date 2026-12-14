@@ -117,22 +117,26 @@ export class CatNameTag2D {
     neckX: number,
     neckY: number,
     neckHalfW: number,
-    headTilt: number,
+    strapAngle: number,
+    fold = 0,
+    curl = 0,
   ): void {
     this.lastCollarRect = null;
     if (!this.isCollarActive()) return;
 
     const pal = NAME_TAG_MATERIALS[this.config.material];
     const strap = NAME_TAG_STRAPS[this.config.strap];
-    const scale = NAME_TAG_SIZE_SCALE[this.config.size];
+    const scale = NAME_TAG_SIZE_SCALE[this.config.size] * (1 - 0.19 * fold);
+    const swing = this.swingAngle * (1 - 0.8 * fold);
+    const bell = this.bellAngle * (1 - 0.8 * fold);
     const name = sanitizeTagName(this.config.name) || 'Kuro';
 
     ctx.save();
     ctx.translate(neckX, neckY);
-    ctx.rotate(headTilt * 0.32);
+    ctx.rotate(strapAngle);
 
     const rx = neckHalfW * 0.96;
-    const dip = 10;
+    const dip = 10 - 5 * fold;
 
     // 1) Collar strap or ball chain
     if (strap.isChain) {
@@ -176,11 +180,27 @@ export class CatNameTag2D {
       ctx.stroke();
     }
 
+    // The charm slides along the strap as the chin rolls into the tucked tail.
+    const slide = 0.54 * rx * curl;
+    const strapY = (x: number) => (strap.isChain ? dip : (dip + 4.1) * 0.5 - 0.4) * (1 - (x / rx) ** 2);
+    const ringY = strapY(slide) + 6 - 4 * fold;
+    const bellX = Math.min(rx * 0.91, slide + 15.2 * scale);
+    const bellY = strapY(bellX) + 4;
+    const link = (x: number, y: number) => {
+      ctx.beginPath();
+      ctx.moveTo(x, strapY(x));
+      ctx.lineTo(x, y + 0.5);
+      ctx.strokeStyle = strap.chainColor || pal.ringColor;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    };
+
     // 2) Optional petite micro-bell
     if (this.config.withBell) {
       ctx.save();
-      ctx.translate(15.2 * scale, dip + 2.8);
-      ctx.rotate(this.bellAngle - headTilt * 0.32);
+      link(bellX, bellY);
+      ctx.translate(bellX, bellY);
+      ctx.rotate(bell - strapAngle);
       ctx.fillStyle = '#e8b842';
       ctx.strokeStyle = '#735012';
       ctx.lineWidth = 0.95;
@@ -207,8 +227,9 @@ export class CatNameTag2D {
     const h = 26.5 * scale;
 
     ctx.save();
-    ctx.translate(0, dip + 3.2);
-    ctx.rotate(this.swingAngle - headTilt * 0.32);
+    link(slide, ringY);
+    ctx.translate(slide, ringY);
+    ctx.rotate(swing - strapAngle);
 
     ctx.strokeStyle = strap.chainColor || pal.ringColor;
     ctx.lineWidth = 1.6;
@@ -279,11 +300,12 @@ export class CatNameTag2D {
     ctx.restore();
     ctx.restore();
 
-    this.lastCollarRect = {
-      x: neckX - w * 0.6,
-      y: neckY + dip + 4,
-      w: w * 1.2,
-      h: h + 14,
-    };
+    // Mirror the canvas transforms in logical space so the fish stays tappable on a rolled neck.
+    const cx = neckX + Math.cos(strapAngle) * slide - Math.sin(strapAngle) * ringY - Math.sin(swing) * tagCy;
+    const cy = neckY + Math.sin(strapAngle) * slide + Math.cos(strapAngle) * ringY + Math.cos(swing) * tagCy;
+    const c = Math.abs(Math.cos(swing)), s = Math.abs(Math.sin(swing));
+    const hw = (c * w + s * h) * 0.5 + 4;
+    const hh = (c * h + s * w) * 0.5 + 4;
+    this.lastCollarRect = { x: cx - hw, y: cy - hh, w: 2 * hw, h: 2 * hh };
   }
 }
