@@ -301,15 +301,24 @@ jobs:
           echo "=== Sign every architecture with a stable identity ==="
           scripts/macos-codesign.sh sign "$APP_PATH"
           REQUIREMENT="$(scripts/macos-codesign.sh requirement "$APP_PATH")"
-          mkdir -p dmg_staging
-          cp -R "$APP_PATH" dmg_staging/
-          ln -s /Applications dmg_staging/Applications
-          hdiutil create -volname "KuroCat" -srcfolder dmg_staging -ov -format UDZO "KuroCat-${TAG}-macos-universal.dmg"
+          # Save the verified app archive even if the runner cannot create a disk image.
           tar -czf "KuroCat-${TAG}-macos-universal.app.tar.gz" -C "src-tauri/target/universal-apple-darwin/release/bundle/macos" "KuroCat.app"
-          ls -lh "KuroCat-${TAG}-macos-universal.dmg" "KuroCat-${TAG}-macos-universal.app.tar.gz"
-          echo "=== Verify the app inside each release artifact ==="
-          scripts/macos-codesign.sh verify-artifact "KuroCat-${TAG}-macos-universal.dmg" "$REQUIREMENT"
-          scripts/macos-codesign.sh verify-artifact "KuroCat-${TAG}-macos-universal.app.tar.gz" "$REQUIREMENT"
+          scripts/macos-codesign.sh verify-artifact "KuroCat-${TAG}-macos-universal.app.tar.gz" "${REQUIREMENT}"
+          STAGING=$(mktemp -d "${RUNNER_TEMP}/kurocat-dmg.XXXXXX")
+          ditto "$APP_PATH" "$STAGING/KuroCat.app"
+          ln -s /Applications "$STAGING/Applications"
+          DMG="KuroCat-${TAG}-macos-universal.dmg"
+          for DELAY in 0 6 15; do
+            sleep "$DELAY"
+            if hdiutil create -volname "KuroCat" -srcfolder "$STAGING" -ov -format UDZO "$DMG" &&
+                scripts/macos-codesign.sh verify-artifact "$DMG" "$REQUIREMENT"; then
+              break
+            fi
+            rm -f -- "$DMG"
+          done
+          if [[ ! -f "$DMG" ]]; then
+            echo "::warning::Disk image unavailable. The verified app archive will be uploaded."
+          fi
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
