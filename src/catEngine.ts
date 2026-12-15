@@ -1298,12 +1298,7 @@ export class KuroCatEngine {
     const lx = (canvasX - offsetX) / uniformScale;
     const ly = (canvasY - offsetY) / uniformScale;
 
-    const dx = lx - this.kbCenterX;
-    const dy = ly - (this.kbCenterY + this.kbBounce * 1.1 + this.deskHopY);
-    const cos = Math.cos(-this.kbTiltRad);
-    const sin = Math.sin(-this.kbTiltRad);
-    const kx = dx * cos - dy * sin;
-    const ky = dx * sin + dy * cos;
+    const { x: kx, y: ky } = this.toKeyboardLocal(lx, ly);
 
     const padX = 7;
     const padY = 6;
@@ -4731,7 +4726,12 @@ export class KuroCatEngine {
 
   private inSwatRange(x: number, y: number): boolean {
     const distance = Math.hypot((x - this.catCenterX) / 143, (y - this.catBaseY + 118) / 120);
-    return y < this.catBaseY && distance <= (this.swattedThisVisit ? 1.10 : 1);
+    if (y < this.catBaseY && distance <= (this.swattedThisVisit ? 1.10 : 1)) {
+      return true;
+    }
+    const keyboard = this.toKeyboardLocal(x, y);
+    return Math.abs(keyboard.y) <= this.kbHeight / 2 &&
+      Math.abs(keyboard.x) <= this.kbWidth * this.deskWidthScale(keyboard.y) / 2;
   }
 
   private swatDuration(beats: 1 | 2 | 3): number {
@@ -4912,6 +4912,14 @@ export class KuroCatEngine {
   }
 
   // ---- Keyboard projection ----
+
+  private toKeyboardLocal(x: number, y: number): Vec2 {
+    const dx = x - this.kbCenterX;
+    const dy = y - (this.kbCenterY + this.kbBounce * 1.1 + this.deskHopY);
+    const cos = Math.cos(-this.kbTiltRad);
+    const sin = Math.sin(-this.kbTiltRad);
+    return { x: dx * cos - dy * sin, y: dx * sin + dy * cos };
+  }
 
   private projectKeyboardPoint(uCol: number, rowPos: number): Vec2 {
     const layout = getKeyboardLayout(this.keyboardLayout);

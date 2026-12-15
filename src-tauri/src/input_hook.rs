@@ -174,6 +174,13 @@ impl WindowsDisplaySleepTracker {
     fn on_monitor_power(&mut self, off: bool) -> Option<bool> {
         self.apply_transition(|s| s.monitor_off = off)
     }
+
+    fn on_desktop_input(&mut self) -> Option<bool> {
+        if self.session_locked || self.system_suspended {
+            return None;
+        }
+        self.on_monitor_power(false)
+    }
 }
 
 #[cfg(windows)]
@@ -219,6 +226,20 @@ fn notify_windows_display_sleep_transition(next: Option<bool>) {
                 });
         }
     }
+}
+
+#[cfg(windows)]
+fn wake_windows_display_tracking_on_input() {
+    if !is_windows_display_sleeping() {
+        return;
+    }
+    // In some remote and multi-display sessions the monitor-on notification never arrives.
+    // Input from the active desktop clears only the display state, leaving lock and suspend alone.
+    let transition = WIN_DISPLAY_SLEEP_TRACKER
+        .lock()
+        .ok()
+        .and_then(|mut tracker| tracker.on_desktop_input());
+    notify_windows_display_sleep_transition(transition);
 }
 
 #[cfg(target_os = "linux")]
@@ -1567,6 +1588,8 @@ pub fn start_global_hooks(app: AppHandle) {
             if let Some(msg) = msg {
                 match msg {
                     RawHookMsg::KeyDown { vk, scan, source } => {
+                        #[cfg(windows)]
+                        wake_windows_display_tracking_on_input();
                         record_focus_trigger_input();
                         #[cfg(windows)]
                         if matches!(vk, 0x09 | 0x0D | 0x1B | 0x5B | 0x5C) {
@@ -1676,6 +1699,8 @@ pub fn start_global_hooks(app: AppHandle) {
                         }
                     }
                     RawHookMsg::MouseDown(btn) => {
+                        #[cfg(windows)]
+                        wake_windows_display_tracking_on_input();
                         record_focus_trigger_input();
                         #[cfg(windows)]
                         if btn == "left" {
@@ -1715,6 +1740,8 @@ pub fn start_global_hooks(app: AppHandle) {
                     }
                     RawHookMsg::MouseWheel(delta) => {
                         #[cfg(windows)]
+                        wake_windows_display_tracking_on_input();
+                        #[cfg(windows)]
                         clear_windows_left_click_pos();
                         emit_input(&app, InputEvent::MouseWheel { delta });
                     }
@@ -1726,6 +1753,8 @@ pub fn start_global_hooks(app: AppHandle) {
                                 continue;
                             }
                         }
+                        #[cfg(windows)]
+                        wake_windows_display_tracking_on_input();
                         let now = Instant::now();
                         // Cat eye-tracking & mouse springs smoothly interpolate 30Hz (20Hz in PC games
                         // and heavy DirectX CAD/3D viewport apps), cutting 1000Hz-8000Hz IPC storms.
@@ -9855,8 +9884,17 @@ mod tests {
 
         // System suspend + resume cycle
         assert_eq!(tr.on_system_suspend(), Some(true));
+        assert_eq!(tr.on_desktop_input(), None);
         assert_eq!(tr.on_system_resume(), Some(false));
         assert!(!tr.is_sleeping());
+
+        assert_eq!(tr.on_monitor_power(true), Some(true));
+        assert_eq!(tr.on_desktop_input(), Some(false));
+        assert_eq!(tr.on_desktop_input(), None);
+        assert_eq!(tr.on_session_lock(), Some(true));
+        assert_eq!(tr.on_monitor_power(true), None);
+        assert_eq!(tr.on_desktop_input(), None);
+        assert_eq!(tr.on_session_unlock(), Some(false));
     }
 
     #[test]
