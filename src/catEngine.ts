@@ -3757,7 +3757,7 @@ export class KuroCatEngine {
   }
 
   private recordPointerSpeed(nx: number, ny: number, now: number): void {
-    if (this.isAnimeSprite2DBreed() || this.privacyMode) return;
+    if (this.isAnimeSprite2DBreed() || this.privacyMode || this.keepsRestingOnMouse()) return;
     const gapMs = now - this.lastPointerSampleAt;
     if (
       this.lastPointerSampleX !== null &&
@@ -4490,6 +4490,10 @@ export class KuroCatEngine {
     }
   }
 
+  private keepsRestingOnMouse(): boolean {
+    return !this.isAnimeSprite2DBreed() && (this.prone > 0.07 || this.asleep);
+  }
+
   public onGlobalMouseMove(nx: number, ny: number): void {
     if (this.fishing2dHook) return;
     const now = performance.now();
@@ -4511,7 +4515,7 @@ export class KuroCatEngine {
     this.lastMouseNY = ny;
     this.lastCursorEyeAt = now;
 
-    if (!this.mouseVisible && !this.tabletActive) {
+    if (this.keepsRestingOnMouse() || (!this.mouseVisible && !this.tabletActive)) {
       if (!(this.asleep && this.sleepAmount > 0.92)) {
         this.wakeAmbient(now);
       }
@@ -4593,7 +4597,7 @@ export class KuroCatEngine {
   }
 
   public onMouseDown(button: string, point?: PadPoint): void {
-    if (this.fishing2dHook) return;
+    if (this.fishing2dHook || this.keepsRestingOnMouse()) return;
     this.cursorSwat = null;
     this.pendingSwat = null;
     if (!this.mouseVisible && !this.tabletActive) return;
@@ -4646,7 +4650,7 @@ export class KuroCatEngine {
   }
 
   public onMouseWheel(delta = 0): void {
-    if (this.fishing2dHook) return;
+    if (this.fishing2dHook || this.keepsRestingOnMouse()) return;
     if (!this.mouseVisible && !this.tabletActive) return;
     const now = performance.now();
     if (this.pad.enabled && !this.tabletActive && delta !== 0) {
@@ -4779,7 +4783,7 @@ export class KuroCatEngine {
       return;
     }
     this.idleAct = null;
-    this.lastInputAt = now;
+    if (!this.keepsRestingOnMouse()) this.lastInputAt = now;
     const beats = this.nextSwatCount(stationary);
     this.cursorSwat = { beats, start: now, x, y, anchorX: x, anchorY: y, sampleAt: now };
     if (this.leftPaw.mode === 'mouse') this.leftPaw.mode = 'idle';
@@ -4802,7 +4806,7 @@ export class KuroCatEngine {
     ) {
       // Ambient cursor gaze runs at ~23 FPS instead of forcing 60-120 FPS redraws;
       // while deeply asleep with eyes closed and cursor outside the cat, skip waking entirely.
-      if (!(this.asleep && this.sleepAmount > 0.92 && !effectiveOverCat)) {
+      if (!(this.asleep && this.sleepAmount > 0.92)) {
         this.wakeAmbient(now);
       }
       if (cursorDelta > 0.0015) {
@@ -4813,6 +4817,13 @@ export class KuroCatEngine {
     this.cursorRelX = relX;
     this.cursorRelY = relY;
     this.cursorOverCat = effectiveOverCat;
+    if (this.asleep && !this.isAnimeSprite2DBreed()) {
+      this.swattedThisVisit = false;
+      this.cursorSwat = null;
+      this.pendingSwat = null;
+      this.resetPetStrokes();
+      return;
+    }
     if (!hasPointerPosition) {
       this.swattedThisVisit = false;
       this.cursorSwat = null;
@@ -4829,7 +4840,8 @@ export class KuroCatEngine {
       }
     }
 
-    if (effectiveOverCat && !this.treatActive && !this.mouseLeftDown && !this.mouseRightDown && now >= this.boopUntil) {
+    if (effectiveOverCat && !this.keepsRestingOnMouse() && !this.treatActive &&
+        !this.mouseLeftDown && !this.mouseRightDown && now >= this.boopUntil) {
       const now = performance.now();
       const px = relX * this.logicalW;
       const py = relY * this.logicalH;
@@ -5304,9 +5316,10 @@ export class KuroCatEngine {
     this.updateTreatState2D(dt, now);
 
     const sleepAfterMs = this.embedded ? 20_000 : 28_000;
-    if (this.cursorSwat) this.lastInputAt = now;
+    if (this.cursorSwat && !this.keepsRestingOnMouse()) this.lastInputAt = now;
     const idleMs = now - this.lastInputAt;
     const blockingSleep =
+      this.cursorSwat !== null ||
       this.agentThinking ||
       scruffWanted ||
       dizzyActive ||
@@ -5455,6 +5468,7 @@ export class KuroCatEngine {
     const canTriggerCurious =
       isCatMode &&
       !this.asleep &&
+      !this.keepsRestingOnMouse() &&
       !this.privacyMode &&
       !this.isCross &&
       !scruffWanted &&
@@ -5560,6 +5574,7 @@ export class KuroCatEngine {
       isCatMode &&
       !this.agentThinking &&
       !this.idleAct &&
+      !this.cursorSwat &&
       !this.asleep &&
       !this.privacyMode &&
       !scruffWanted &&
@@ -6609,7 +6624,8 @@ export class KuroCatEngine {
         contact = phase >= 94 && phase < 125;
       }
       const room = Math.max(14, (sideSign < 0 ? swat.x : this.logicalW - swat.x) - 17);
-      const center = this.catCenterX + (swat.x - this.catCenterX) * lift;
+      const chestX = this.catCenterX + (this.spinePoint(0.65, 0).x - this.catCenterX) * this.prone;
+      const center = chestX + (swat.x - chestX) * lift;
       paw.mode = 'swat';
       paw.target = {
         x: center + sideSign * Math.min(span, room),
