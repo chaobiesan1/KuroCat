@@ -4188,9 +4188,25 @@ export class KuroCatEngine {
     if (this.prone <= 0.002) return shoulder;
     const head = this.spinePoint(0.24, breath);
     const side = paw.side === 'left' ? -1 : 1;
+    // Lying down, the forelegs leave the chest on either side just under the jaw,
+    // the same way the standing arms leave the chest under the collar.
     return {
-      x: shoulder.x + (head.x + 23 + side * 15 - shoulder.x) * this.prone,
-      y: shoulder.y + (this.catBaseY - 13 + side * 4 - shoulder.y) * this.prone,
+      x: shoulder.x + (head.x + side * 30 - shoulder.x) * this.prone,
+      y: shoulder.y + (head.y + 36 - shoulder.y) * this.prone,
+    };
+  }
+
+  // A lying cat cannot reach over its own head. A cursor on the face is caught with both
+  // paws in front of it; beside the face, the far paw stays on its own side.
+  private keepPronePawOffFace(target: Vec2, sideSign: number, catchX: number): Vec2 {
+    const head = this.spinePoint(0.24, 0);
+    const onFace = Math.max(0, Math.min(1, (70 - Math.abs(catchX - head.x)) / 14));
+    const y = Math.max(target.y, head.y - 6 - 30 * onFace);
+    const band = Math.max(0, Math.min(1, (head.y + 50 - y) / 18)) * (1 - onFace);
+    const out = Math.max(sideSign * (target.x - head.x), 64 * band);
+    return {
+      x: target.x + (head.x + sideSign * out - target.x) * this.prone,
+      y: target.y + (y - target.y) * this.prone,
     };
   }
 
@@ -4485,10 +4501,7 @@ export class KuroCatEngine {
     if (!spec) return;
     this.wakeAction();
     // Start the stationary timeout on the last release, including a held or repeated key.
-    if (!this.heldKeys.size && !this.catTail.heldVks.size && this.hasPointerPosition &&
-        !this.isAnimeSprite2DBreed() && this.inSwatRange(this.cursorRelX * this.logicalW, this.cursorRelY * this.logicalH)) {
-      this.pendingSwat = { at: performance.now() + 2000, stationary: true };
-    }
+    if (!this.heldKeys.size && !this.catTail.heldVks.size) this.queueSwatAfterInput();
     let stillHeldSameSpec = false;
     for (const h of this.heldKeys.values()) {
       if (h.specId === spec.id) {
@@ -4617,14 +4630,17 @@ export class KuroCatEngine {
   }
 
   public onMouseDown(button: string, point?: PadPoint): void {
-    if (this.fishing2dHook || this.keepsRestingOnMouse()) return;
+    if (this.fishing2dHook) return;
+    // A prone cat answers clicks with its paw and stays lying down.
+    const resting = this.keepsRestingOnMouse();
     this.cursorSwat = null;
     this.pendingSwat = null;
     if (!this.mouseVisible && !this.tabletActive) return;
     if (this.pad.enabled && !this.tabletActive) this.pad.press(point);
     const now = performance.now();
-    this.wakeCat(now, 'abrupt');
-    this.squashSpring.kick(1.2);
+    if (resting) this.wakeAction(now);
+    else this.wakeCat(now, 'abrupt');
+    this.squashSpring.kick(resting ? 0.4 : 1.2);
     if (button === 'left') {
       this.mouseLeftDown = true;
       this.mouseDownAt.left = now;
@@ -4653,6 +4669,15 @@ export class KuroCatEngine {
     this.leftPaw.lastActiveAt = now;
   }
 
+  // After the last key or mouse button is released, catch a cursor still resting nearby.
+  private queueSwatAfterInput(): void {
+    if (this.hasPointerPosition && !this.isAnimeSprite2DBreed() &&
+        !this.mouseLeftDown && !this.mouseRightDown && !this.mouseMiddleDown &&
+        this.inSwatRange(this.cursorRelX * this.logicalW, this.cursorRelY * this.logicalH)) {
+      this.pendingSwat = { at: performance.now() + 2000, stationary: true };
+    }
+  }
+
   public onMouseUp(button: string): void {
     if (this.fishing2dHook) return;
     if (!this.mouseVisible && !this.tabletActive) return;
@@ -4667,10 +4692,12 @@ export class KuroCatEngine {
       this.mouseMiddleDown = false;
       this.mouseDownAt.middle = 0;
     }
+    this.queueSwatAfterInput();
   }
 
   public onMouseWheel(delta = 0): void {
-    if (this.fishing2dHook || this.keepsRestingOnMouse()) return;
+    if (this.fishing2dHook) return;
+    const resting = this.keepsRestingOnMouse();
     if (!this.mouseVisible && !this.tabletActive) return;
     const now = performance.now();
     if (this.pad.enabled && !this.tabletActive && delta !== 0) {
@@ -4679,7 +4706,8 @@ export class KuroCatEngine {
     if (delta !== 0) {
       this.foundationKnobAngle = (this.foundationKnobAngle + Math.sign(delta) * 0.48) % (Math.PI * 2);
     }
-    this.wakeCat(now, 'abrupt');
+    if (resting) this.wakeAction(now);
+    else this.wakeCat(now, 'abrupt');
     this.mouseScrollFlash = 1;
     this.lastMouseMoveAt = now;
     this.lastMouseClickAt = now;
@@ -4689,6 +4717,8 @@ export class KuroCatEngine {
     this.animeChibi.onMouseAction(now);
     this.leftPaw.mode = 'mouse';
     this.leftPaw.lastActiveAt = now;
+    this.cursorSwat = null;
+    this.queueSwatAfterInput();
   }
 
   private resetPetStrokes(): void {
@@ -5366,7 +5396,7 @@ export class KuroCatEngine {
       !this.gamepadActive && !fishing2dLocked && !this.isCross && !isTypingRecently &&
       !this.agentThinking && !scruffWanted && !dizzyActive && !peekWanted && !boopActive &&
       !chinActive && !this.treatActive && this.petEnergy < 0.15 && !this.pad.points.length &&
-      !this.mouseLeftDown && !this.mouseRightDown && !this.mouseMiddleDown &&
+      (this.prone > 0.07 || (!this.mouseLeftDown && !this.mouseRightDown && !this.mouseMiddleDown)) &&
       (!this.idleAct || this.idleAct.loafGroom || !['stretch', 'groom', 'knead', 'cheer', 'wave'].includes(this.idleAct.kind));
     // The cat can doze off without unfolding its paws or sitting back up.
     const restTarget = relax || (wantSleep && this.sleepPose === 'loaf') ? 1 : 0;
@@ -6654,6 +6684,7 @@ export class KuroCatEngine {
         x: center + sideSign * (Math.min(span, room) - 20),
         y: startY + (swat.y - startY + scoopY * (1 - 0.36 * this.prone) + sideSign * 3 * this.prone) * lift,
       };
+      if (this.prone > 0.002) paw.target = this.keepPronePawOffFace(paw.target, sideSign, swat.x);
       if (contact) paw.impactSquash = 0.48;
     } else if (this.stretchAmount > 0.10 && !heldKey && paw.mode !== 'mouse' &&
         !(paw.mode === 'poke' && paw.pokeTime < 0.13) && !(this.wakeRoutineActive && (now - this.lastAnyKeyAt < 180 || this.heldKeys.size > 0))) {
@@ -11977,8 +12008,9 @@ export class KuroCatEngine {
       (rag ? 'rgba(93,81,72,0.80)' : 'rgba(210,212,216,0.62)');
     const swat = this.cursorSwat;
     const wristOnly = swat && swat.beats > 1 && now - swat.start >= this.swatRepeatStartMs;
-    const armX = wristOnly ? swat.x + side * 11.5 : x;
-    const armY = wristOnly ? swat.y + 2 : y;
+    let armX = wristOnly ? swat.x + side * 11.5 : x;
+    let armY = wristOnly ? swat.y + 2 : y;
+    if (wristOnly && this.prone > 0.002) ({ x: armX, y: armY } = this.keepPronePawOffFace({ x: armX, y: armY }, side, swat!.x));
     const dx = armX - sh.x, dy = armY - sh.y;
     const bend = Math.min(1, Math.hypot(dx, dy) / 60);
     const across = Math.max(0, -side * dx);
@@ -11995,19 +12027,12 @@ export class KuroCatEngine {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.save();
-    if (this.prone > 0.5) {
-      const head = this.spinePoint(0.24, breath);
-      const visibleArm = new Path2D();
-      visibleArm.rect(0, 0, this.logicalW, this.logicalH);
-      visibleArm.ellipse(head.x, head.y + 2, 53, 39, this.headTilt, 0, Math.PI * 2);
-      ctx.clip(visibleArm, 'evenodd');
-    }
     const edge = ctx.createLinearGradient(sh.x, sh.y, x, y);
     edge.addColorStop(0, 'rgba(0,0,0,0)');
     edge.addColorStop(0.38, ink);
     edge.addColorStop(1, ink);
     ctx.strokeStyle = edge;
-    const armWidth = 24 - 7 * this.prone;
+    const armWidth = 24 - 2 * this.prone;
     ctx.lineWidth = armWidth + 2.2;
     ctx.stroke(arm);
     ctx.strokeStyle = fur;
@@ -12018,7 +12043,7 @@ export class KuroCatEngine {
     ctx.scale(side, 1);
     const wristTurn = wristOnly ? Math.max(0, Math.min(1, side * (x - armX) / 23)) : 0;
     ctx.rotate((-0.65 + wristTurn * 0.72) * bend);
-    ctx.scale(1 - 0.14 * this.prone, 1 - 0.17 * this.prone);
+    ctx.scale(1 - 0.04 * this.prone, 1 - 0.05 * this.prone);
     ctx.scale(1 + paw.impactSquash * 0.16, 1 - paw.impactSquash * 0.14);
     ctx.beginPath();
     ctx.ellipse(0, 0, 13.5, 13, 0, 0, 2 * Math.PI);
