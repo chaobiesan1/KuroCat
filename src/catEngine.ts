@@ -4189,8 +4189,8 @@ export class KuroCatEngine {
     const head = this.spinePoint(0.24, breath);
     const side = paw.side === 'left' ? -1 : 1;
     return {
-      x: shoulder.x + (head.x + 16 + side * 19 - shoulder.x) * this.prone,
-      y: shoulder.y + (this.catBaseY - 27 - shoulder.y) * this.prone,
+      x: shoulder.x + (head.x + 23 + side * 15 - shoulder.x) * this.prone,
+      y: shoulder.y + (this.catBaseY - 13 + side * 4 - shoulder.y) * this.prone,
     };
   }
 
@@ -6647,12 +6647,12 @@ export class KuroCatEngine {
       const shoulder = this.getPointerShoulder(paw, 0);
       const tuckX = this.catCenterX + sideSign * 20;
       const startX = tuckX + (shoulder.x - tuckX) * this.prone;
-      const startY = this.catBaseY - 12 * this.prone;
+      const startY = this.catBaseY + (shoulder.y + 6 - this.catBaseY) * this.prone;
       const center = startX + (swat.x + sideSign * 20 - startX) * lift;
       paw.mode = 'swat';
       paw.target = {
         x: center + sideSign * (Math.min(span, room) - 20),
-        y: startY + (swat.y - startY + scoopY * (1 - 0.36 * this.prone)) * lift,
+        y: startY + (swat.y - startY + scoopY * (1 - 0.36 * this.prone) + sideSign * 3 * this.prone) * lift,
       };
       if (contact) paw.impactSquash = 0.48;
     } else if (this.stretchAmount > 0.10 && !heldKey && paw.mode !== 'mouse' &&
@@ -7327,7 +7327,7 @@ export class KuroCatEngine {
       (this.privacyMode && peekP < 0.25) ||
       this.leftPaw.mode === 'privacy' ||
       this.rightPaw.mode === 'privacy' ||
-      this.cursorSwat !== null ||
+      (this.cursorSwat !== null && (this.prone < 0.5 || this.cursorSwat.y < this.catBaseY - 28)) ||
       this.leftPaw.mode === 'groom' ||
       this.rightPaw.mode === 'groom' ||
       this.rightPaw.mode === 'think' ||
@@ -8784,6 +8784,14 @@ export class KuroCatEngine {
         p.y += (base.y - p.y + breath * (1 - i / 7)) * total + (low * ly + curl * cy + side * sy) * w;
       }
     }
+    // Keep the cheeks round when the head leans left while the low torso stays on the desk.
+    const cheekBlend = low * (1 - Math.min(1, curl + side));
+    const brow = left[1], cheek = left[2], jaw = left[3], chest = left[4];
+    cheek.x += (Math.min(cheek.x, brow.x + 2) - cheek.x) * cheekBlend;
+    jaw.x += (Math.min(jaw.x, cheek.x + 2) - jaw.x) * cheekBlend;
+    jaw.y += (Math.max(jaw.y, cheek.y + 12) - jaw.y) * cheekBlend;
+    chest.x += (Math.min(chest.x, jaw.x + 5) - chest.x) * cheekBlend;
+    chest.y += (Math.max(chest.y, jaw.y + 7) - chest.y) * cheekBlend;
   }
 
   private drawCatBody(ctx: CanvasRenderingContext2D, breath: number, purrShift: number): void {
@@ -11959,7 +11967,7 @@ export class KuroCatEngine {
 
   // Bow the elbows out, with the wrists turning back toward the catch. A straight
   // shoulder-to-paw segment would keep the forelegs parallel when the paws meet.
-  private drawSwatArm(ctx: CanvasRenderingContext2D, paw: PawState, sh: Vec2, now: number): void {
+  private drawSwatArm(ctx: CanvasRenderingContext2D, paw: PawState, sh: Vec2, now: number, breath: number): void {
     const side = paw.side === 'left' ? -1 : 1;
     const { x, y } = paw.pos;
     const skin = this.customSkin;
@@ -11986,20 +11994,31 @@ export class KuroCatEngine {
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+    ctx.save();
+    if (this.prone > 0.5) {
+      const head = this.spinePoint(0.24, breath);
+      const visibleArm = new Path2D();
+      visibleArm.rect(0, 0, this.logicalW, this.logicalH);
+      visibleArm.ellipse(head.x, head.y + 2, 53, 39, this.headTilt, 0, Math.PI * 2);
+      ctx.clip(visibleArm, 'evenodd');
+    }
     const edge = ctx.createLinearGradient(sh.x, sh.y, x, y);
     edge.addColorStop(0, 'rgba(0,0,0,0)');
     edge.addColorStop(0.38, ink);
     edge.addColorStop(1, ink);
     ctx.strokeStyle = edge;
-    ctx.lineWidth = 26.2;
+    const armWidth = 24 - 7 * this.prone;
+    ctx.lineWidth = armWidth + 2.2;
     ctx.stroke(arm);
     ctx.strokeStyle = fur;
-    ctx.lineWidth = 24;
+    ctx.lineWidth = armWidth;
     ctx.stroke(arm);
+    ctx.restore();
     ctx.translate(x, y);
     ctx.scale(side, 1);
     const wristTurn = wristOnly ? Math.max(0, Math.min(1, side * (x - armX) / 23)) : 0;
     ctx.rotate((-0.65 + wristTurn * 0.72) * bend);
+    ctx.scale(1 - 0.14 * this.prone, 1 - 0.17 * this.prone);
     ctx.scale(1 + paw.impactSquash * 0.16, 1 - paw.impactSquash * 0.14);
     ctx.beginPath();
     ctx.ellipse(0, 0, 13.5, 13, 0, 0, 2 * Math.PI);
@@ -12105,7 +12124,7 @@ export class KuroCatEngine {
         ? this.getPointerShoulder(paw, breath)
         : this.getLiveShoulder(paw, breath);
       if (paw.mode === 'swat') {
-        this.drawSwatArm(ctx, paw, sh, performance.now());
+        this.drawSwatArm(ctx, paw, sh, performance.now(), breath);
         return;
       }
       if (this.idleAct?.loafGroom && paw.mode === 'groom') {
