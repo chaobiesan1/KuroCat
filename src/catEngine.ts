@@ -4182,6 +4182,17 @@ export class KuroCatEngine {
     };
   }
 
+  private getPointerShoulder(paw: PawState, breath: number): Vec2 {
+    const shoulder = this.getLiveShoulder(paw, breath);
+    if (this.prone <= 0.002) return shoulder;
+    const head = this.spinePoint(0.24, breath);
+    const side = paw.side === 'left' ? -1 : 1;
+    return {
+      x: shoulder.x + (head.x + 16 + side * 19 - shoulder.x) * this.prone,
+      y: shoulder.y + (this.catBaseY - 27 - shoulder.y) * this.prone,
+    };
+  }
+
   private getLiveCurledPawPos(paw: PawState, breath: number): Vec2 {
     // Bent forearm elbow -> cute curled paw sitting near lower belly (matches 8.3s / 10.6s!)
     const sp = this.spinePoint(0.84, breath);
@@ -4491,7 +4502,7 @@ export class KuroCatEngine {
   }
 
   private keepsRestingOnMouse(): boolean {
-    return !this.isAnimeSprite2DBreed() && (this.prone > 0.07 || this.asleep);
+    return !this.isAnimeSprite2DBreed() && !this.asleep && this.prone > 0.07;
   }
 
   public onGlobalMouseMove(nx: number, ny: number): void {
@@ -4515,7 +4526,10 @@ export class KuroCatEngine {
     this.lastMouseNY = ny;
     this.lastCursorEyeAt = now;
 
-    if (this.keepsRestingOnMouse() || (!this.mouseVisible && !this.tabletActive)) {
+    const wasAsleep = this.asleep;
+    if (wasAsleep && !this.isAnimeSprite2DBreed()) this.wakeCat(now, 'abrupt', false);
+
+    if (!this.mouseVisible && !this.tabletActive) {
       if (!(this.asleep && this.sleepAmount > 0.92)) {
         this.wakeAmbient(now);
       }
@@ -4530,7 +4544,11 @@ export class KuroCatEngine {
 
     // Casual mouse travel uses ambient (~23 FPS) pacing unless it wakes a sleeping cat
     // or triggers laser-pointer Curious mode in update().
-    this.wakeCat(now, 'abrupt', false);
+    if (this.keepsRestingOnMouse() || this.wakeRoutineActive) {
+      this.wakeAmbient(now);
+    } else if (!wasAsleep || this.isAnimeSprite2DBreed()) {
+      this.wakeCat(now, 'abrupt', false);
+    }
     // On desktop, onGlobalMouseMove carries true full-screen 0..1 coords; on embedded web, window pointermove feeds onPointerSpeedSample directly
     if (!this.embedded) {
       this.recordPointerSpeed(nx, ny, now);
@@ -4545,7 +4563,7 @@ export class KuroCatEngine {
     this.tabletTargetPenY = (Math.max(0, Math.min(1, ny)) - 0.5) * 2 * dir;
     this.lastMouseMoveAt = now;
 
-    if (!this.cursorSwat) this.leftPaw.mode = 'mouse';
+    if (!this.cursorSwat && !this.wakeRoutineActive) this.leftPaw.mode = 'mouse';
     this.leftPaw.lastActiveAt = now;
   }
 
@@ -4817,12 +4835,10 @@ export class KuroCatEngine {
     this.cursorRelX = relX;
     this.cursorRelY = relY;
     this.cursorOverCat = effectiveOverCat;
-    if (this.asleep && !this.isAnimeSprite2DBreed()) {
-      this.swattedThisVisit = false;
-      this.cursorSwat = null;
-      this.pendingSwat = null;
-      this.resetPetStrokes();
-      return;
+    if (this.asleep && !this.isAnimeSprite2DBreed() && hasPointerPosition &&
+        cursorDelta > 0.006 &&
+        (cursorDelta < 0.3 || effectiveOverCat || this.inSwatRange(relX * this.logicalW, relY * this.logicalH))) {
+      this.wakeCat(now, 'abrupt', false);
     }
     if (!hasPointerPosition) {
       this.swattedThisVisit = false;
@@ -5892,7 +5908,7 @@ export class KuroCatEngine {
       const tailDir = Math.max(-1, Math.min(1, (this.catTail.tipX - this.catCenterX) / (this.kbWidth * 0.5)));
       targetLean = tailDir * 0.14 * this.catTail.reach;
     }
-    this.spineLean = this.spineLeanSpring.step(targetLean * peekCalm, dt);
+    this.spineLean = this.spineLeanSpring.step(targetLean * peekCalm * (1 - 0.68 * this.prone), dt);
 
     // Screen-center gaze basis on desktop (prevents cats parked in a screen corner from
     // permanently rolling their eyes toward the opposite corner!), smoothly blending into local
@@ -6624,12 +6640,15 @@ export class KuroCatEngine {
         contact = phase >= 94 && phase < 125;
       }
       const room = Math.max(14, (sideSign < 0 ? swat.x : this.logicalW - swat.x) - 17);
-      const chestX = this.catCenterX + (this.spinePoint(0.65, 0).x - this.catCenterX) * this.prone;
-      const center = chestX + (swat.x - chestX) * lift;
+      const shoulder = this.getPointerShoulder(paw, 0);
+      const tuckX = this.catCenterX + sideSign * 20;
+      const startX = tuckX + (shoulder.x - tuckX) * this.prone;
+      const startY = this.catBaseY - 12 * this.prone;
+      const center = startX + (swat.x + sideSign * 20 - startX) * lift;
       paw.mode = 'swat';
       paw.target = {
-        x: center + sideSign * Math.min(span, room),
-        y: this.catBaseY + (swat.y - this.catBaseY) * lift + scoopY * lift,
+        x: center + sideSign * (Math.min(span, room) - 20),
+        y: startY + (swat.y - startY + scoopY * (1 - 0.36 * this.prone)) * lift,
       };
       if (contact) paw.impactSquash = 0.48;
     } else if (this.stretchAmount > 0.10 && !heldKey && paw.mode !== 'mouse' &&
@@ -11951,12 +11970,13 @@ export class KuroCatEngine {
     const dx = armX - sh.x, dy = armY - sh.y;
     const bend = Math.min(1, Math.hypot(dx, dy) / 60);
     const across = Math.max(0, -side * dx);
-    const elbow = side * (23 + 14 * Math.min(1, -dy / 100)) * bend;
+    const elbow = side * (23 + 14 * Math.min(1, -dy / 100)) * bend * (1 - 0.52 * this.prone);
     const arm = new Path2D();
     arm.moveTo(sh.x, sh.y);
     arm.bezierCurveTo(
       sh.x + dx * 0.24 + elbow, sh.y + dy * 0.12 + 12 * bend,
-      armX + side * (29 - Math.min(28, across * 0.26)) * bend, armY + 28 * bend,
+      armX + side * (29 - Math.min(28, across * 0.26)) * bend * (1 - 0.44 * this.prone),
+      armY + (28 - 13 * this.prone) * bend,
       x, y,
     );
     ctx.save();
@@ -12077,7 +12097,9 @@ export class KuroCatEngine {
     // 3) Plump velvety poking / mouse-holding cat arm!
     const activeArmWeight = Math.max(0, 1 - paw.idleWeight - paw.curlWeight);
     if (activeArmWeight > 0.05) {
-      const sh = this.getLiveShoulder(paw, breath);
+      const sh = paw.mode === 'swat' || paw.mode === 'mouse'
+        ? this.getPointerShoulder(paw, breath)
+        : this.getLiveShoulder(paw, breath);
       if (paw.mode === 'swat') {
         this.drawSwatArm(ctx, paw, sh, performance.now());
         return;
