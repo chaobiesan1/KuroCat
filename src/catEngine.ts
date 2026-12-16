@@ -2485,6 +2485,7 @@ export class KuroCatEngine {
 
   // Alive cat emotional state machine: curious (laser-pointer eyes), sleepy loaf (Zzz), idle fidgets, cross (airplane ears + tail desk-thump!)
   private lastInputAt = performance.now();
+  private lastRestPointerAt = -Infinity;
   private asleep = false;
   private sleepAmount = 0;
   private breathPhase = 0;
@@ -4525,6 +4526,7 @@ export class KuroCatEngine {
     this.lastMouseNX = nx;
     this.lastMouseNY = ny;
     this.lastCursorEyeAt = now;
+    if (this.keepsRestingOnMouse()) this.lastRestPointerAt = now;
 
     const wasAsleep = this.asleep;
     if (wasAsleep && !this.isAnimeSprite2DBreed()) this.wakeCat(now, 'abrupt', false);
@@ -4829,6 +4831,7 @@ export class KuroCatEngine {
       }
       if (cursorDelta > 0.0015) {
         this.lastCursorEyeAt = now;
+        if (hasPointerPosition && this.keepsRestingOnMouse()) this.lastRestPointerAt = now;
       }
     }
     this.hasPointerPosition = hasPointerPosition;
@@ -5346,7 +5349,8 @@ export class KuroCatEngine {
       this.petEnergy >= 0.15 ||
       (this.pad.enabled && this.pad.points.length > 0) ||
       (this.idleAct !== null && ['doze', 'yawn', 'stretch', 'groom', 'knead'].includes(this.idleAct.kind));
-    if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && idleMs > sleepAfterMs) {
+    const sleepIdleMs = now - Math.max(this.lastInputAt, this.lastRestPointerAt);
+    if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && sleepIdleMs > sleepAfterMs) {
       this.asleep = true;
       this.isCross = false;
       this.idleAct = null;
