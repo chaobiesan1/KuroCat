@@ -1,7 +1,7 @@
 name: Suica desktop builds
 on:
   push:
-    branches: [suica-macos]
+    branches: [suica-macos, suica-win]
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,6 +25,7 @@ jobs:
           path: src-tauri/target/x86_64-pc-windows-msvc/release/KuroCat.exe
           if-no-files-found: error
   build:
+    if: github.ref_name != 'suica-win'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
