@@ -6394,6 +6394,8 @@ let gamepadActive = false;
 const MIN_BUBBLE_STAGE_W_LOG = 280;
 
 type BubbleHeadroomInsets = {
+  /** Part of `left` that belongs to the walking apron (sync events only). */
+  roamLeft?: number;
   top: number;
   left: number;
   right: number;
@@ -6409,6 +6411,7 @@ let appliedBubbleLeftLog = 0;
 /** Left window apron the walking 2D cat is using; it sits outside the bubble apron. */
 let appliedRoamLeftLog = 0;
 let roamApronInFlight = false;
+let roamApronViewportCheck: (() => void) | null = null;
 let roamApronQueued: number | null = null;
 let roamApronRequested = 0;
 let roamSurfaceEl: HTMLCanvasElement | null = null;
@@ -6456,7 +6459,8 @@ function isBubbleHeadroomActiveOrInFlight(): boolean {
     bubbleHeadroomInFlight ||
     appliedBubbleHeadroomLog > 0 ||
     appliedBubbleLeftLog > 0 ||
-    appliedBubbleRightLog > 0
+    appliedBubbleRightLog > 0 ||
+    appliedRoamLeftLog > 0
   );
 }
 
@@ -6496,14 +6500,16 @@ function syncBubbleInsetsCssClampedToViewport(): void {
   }
   document.documentElement.style.setProperty('--bubble-headroom', `${effTop}px`);
 
-  const appliedHoriz = appliedBubbleLeftLog + appliedBubbleRightLog;
+  // The walking apron sits outside the bubble's own one, on the left.
+  const appliedLeft = appliedBubbleLeftLog + appliedRoamLeftLog;
+  const appliedHoriz = appliedLeft + appliedBubbleRightLog;
   if (appliedHoriz > 0) {
-    let effLeft = appliedBubbleLeftLog;
+    let effLeft = appliedLeft;
     let effRight = appliedBubbleRightLog;
     if (canonicalBaseStageW > 0 && window.innerWidth > 0) {
       const actualExtraW = Math.max(0, Math.round(window.innerWidth - canonicalBaseStageW));
       if (actualExtraW < appliedHoriz - 2) {
-        const ratio = appliedBubbleLeftLog / appliedHoriz;
+        const ratio = appliedLeft / appliedHoriz;
         effLeft = Math.round(actualExtraW * ratio);
         effRight = Math.max(0, actualExtraW - effLeft);
       }
@@ -6539,7 +6545,7 @@ function estimateInFlightLeftRatio(baseStageW: number, requestedHoriz: number): 
   if (winLeft + baseStageW < workLeft - 2 || winLeft > workRight + 2) {
     return 0.5;
   }
-  const petLeft = winLeft + appliedBubbleLeftLog;
+  const petLeft = winLeft + appliedRoamLeftLog + appliedBubbleLeftLog;
   const availL = Math.max(0, petLeft - workLeft);
   const availR = Math.max(0, workRight - (petLeft + baseStageW));
   const total = Math.min(requestedHoriz, availL + availR);
@@ -6562,6 +6568,15 @@ function estimateInFlightLeftRatio(baseStageW: number, requestedHoriz: number): 
 }
 
 function setInFlightBubblePadLeft(baseStageW: number, ratio: number): void {
+  if (appliedRoamLeftLog > 0) {
+    // `ratio` splits the bubble's share only; the walking apron is always on the left.
+    const roam = appliedRoamLeftLog;
+    document.documentElement.style.setProperty(
+      '--bubble-pad-left',
+      `calc(${roam}px + (100vw - ${baseStageW + roam}px) * ${Math.min(1, Math.max(0, ratio)).toFixed(6)})`,
+    );
+    return;
+  }
   if (ratio <= 0.001) {
     document.documentElement.style.setProperty('--bubble-pad-left', '0px');
   } else if (ratio >= 0.999) {
@@ -6629,11 +6644,14 @@ function applyBubbleHeadroomSync(raw: BubbleHeadroomInsets | null): void {
   if (nextEpoch < bubbleHeadroomEpoch) return;
 
   const nextTop = Number.isFinite(raw.top) && raw.top > 0 ? raw.top : 0;
-  const nextLeft = Number.isFinite(raw.left) && raw.left > 0 ? Math.max(0, raw.left - appliedRoamLeftLog) : 0;
+  const nextRoam =
+    typeof raw.roamLeft === 'number' && Number.isFinite(raw.roamLeft) ? Math.max(0, raw.roamLeft) : appliedRoamLeftLog;
+  const nextLeft = Number.isFinite(raw.left) && raw.left > 0 ? Math.max(0, raw.left - nextRoam) : 0;
   const nextRight = Number.isFinite(raw.right) && raw.right > 0 ? raw.right : 0;
 
   const insetsChanged =
     Math.abs(nextTop - appliedBubbleHeadroomLog) > 0.01 ||
+    Math.abs(nextRoam - appliedRoamLeftLog) > 0.01 ||
     Math.abs(nextLeft - appliedBubbleLeftLog) > 0.01 ||
     Math.abs(nextRight - appliedBubbleRightLog) > 0.01;
 
@@ -6641,6 +6659,7 @@ function applyBubbleHeadroomSync(raw: BubbleHeadroomInsets | null): void {
   bubbleHeadroomEpoch = nextEpoch;
   appliedBubbleHeadroomLog = nextTop;
   appliedBubbleLeftLog = nextLeft;
+  appliedRoamLeftLog = nextRoam;
   appliedBubbleRightLog = nextRight;
   lastBubbleReqTop = Math.round(nextTop);
   lastBubbleReqHoriz = Math.round(nextLeft + nextRight);
@@ -6707,7 +6726,7 @@ function getPetStageWidth(): number {
   }
   const insetDerived = Math.max(
     1,
-    Math.round(window.innerWidth - appliedBubbleLeftLog - appliedBubbleRightLog),
+    Math.round(window.innerWidth - appliedRoamLeftLog - appliedBubbleLeftLog - appliedBubbleRightLog),
   );
   const raw = petStageEl?.clientWidth ? Math.min(petStageEl.clientWidth, window.innerWidth) : insetDerived;
   return Math.max(1, raw);
@@ -7074,7 +7093,9 @@ function requestRoamApron(cssPx: number): void {
   void invoke<{ insets: BubbleHeadroomInsets; walkLeft: number }>('set_roam_apron', { leftLog: target })
     .then((res) => {
       const ins = res?.insets;
-      if (!ins || ins.stale) return;
+      if (!ins || ins.stale) return undefined;
+      // A rescale or collapse overtook this request and has already taken the apron back.
+      if (typeof ins.epoch === 'number' && ins.epoch < bubbleHeadroomEpoch) return undefined;
       const walk = Number.isFinite(res.walkLeft) && res.walkLeft > 0 ? res.walkLeft : 0;
       appliedRoamLeftLog = walk;
       appliedBubbleHeadroomLog = Number.isFinite(ins.top) && ins.top > 0 ? ins.top : 0;
@@ -7082,11 +7103,15 @@ function requestRoamApron(cssPx: number): void {
       appliedBubbleRightLog = Number.isFinite(ins.right) && ins.right > 0 ? ins.right : 0;
       updateCanonicalBaseStage(ins.baseWidth, ins.baseHeight);
       document.documentElement.style.setProperty('--bubble-headroom', `${appliedBubbleHeadroomLog}px`);
+      // The reply can beat the page's own resize; fixed pads on the old width would squash the cat.
+      return waitForRoamViewport(
+        canonicalBaseStageW + appliedRoamLeftLog + appliedBubbleLeftLog + appliedBubbleRightLog,
+      );
     })
     .catch(() => {})
     .finally(() => {
       roamApronInFlight = false;
-      syncBubblePadCssFromApplied();
+      syncBubbleInsetsCssClampedToViewport();
       clearTransientStageLocks();
       engine?.resize();
       refreshNightLampOverlayAndHitRect();
@@ -7095,6 +7120,32 @@ function requestRoamApron(cssPx: number): void {
       roamApronQueued = null;
       if (queued !== null && queued !== roamApronRequested) requestRoamApron(queued);
     });
+}
+
+/** Resolves once the page is as wide as the native window, or after a short grace period. */
+function waitForRoamViewport(expectedW: number): Promise<void> {
+  const ready = () => Math.abs(window.innerWidth - expectedW) <= 2;
+  if (ready()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer);
+      roamApronViewportCheck = null;
+      resolve();
+    };
+    const timer = window.setTimeout(done, 300);
+    roamApronViewportCheck = () => {
+      if (ready()) done();
+    };
+  });
+}
+
+/** Size the walking overlay; CSS pins its right edge to the stage, so a wider window never moves it. */
+function fitRoamSurface(cssW: number, cssH: number): void {
+  if (!roamSurfaceEl) return;
+  const w = `${cssW}px`;
+  const h = `${cssH}px`;
+  if (roamSurfaceEl.style.width !== w) roamSurfaceEl.style.width = w;
+  if (roamSurfaceEl.style.height !== h) roamSurfaceEl.style.height = h;
 }
 
 function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
@@ -7233,7 +7284,8 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
         const lockH = Math.max(1, baseH);
         if (horizPendingWmSize) {
           document.documentElement.style.setProperty('--bubble-stage-w', `${lockW}px`);
-          setInFlightBubblePadLeft(lockW, expectedHoriz > 0 ? parsed.left / expectedHoriz : 0.5);
+          const bubbleHoriz = appliedBubbleLeftLog + parsed.right;
+          setInFlightBubblePadLeft(lockW, bubbleHoriz > 0 ? appliedBubbleLeftLog / bubbleHoriz : 0.5);
         } else {
           syncBubblePadCssFromApplied();
           document.documentElement.style.removeProperty('--bubble-stage-w');
@@ -7605,8 +7657,13 @@ window.addEventListener('resize', () => {
     pendingResizeAfterHeadroom = true;
     return;
   }
+  // The stage is pinned while the walking apron changes; `requestRoamApron` releases it.
+  if (roamApronInFlight) {
+    roamApronViewportCheck?.();
+    return;
+  }
   if (awaitingHeadroomWmSize) {
-    const expectedHoriz = appliedBubbleLeftLog + appliedBubbleRightLog;
+    const expectedHoriz = appliedRoamLeftLog + appliedBubbleLeftLog + appliedBubbleRightLog;
     const expectedMinW =
       canonicalBaseStageW > 0
         ? Math.round(canonicalBaseStageW + expectedHoriz) - 2
@@ -7638,12 +7695,13 @@ window.addEventListener('resize', () => {
   // Self-heal if native window shrank underneath stale bubble insets or transient px locks.
   if (
     (appliedBubbleHeadroomLog > 0 && window.innerHeight <= appliedBubbleHeadroomLog + 32) ||
-    (appliedBubbleLeftLog + appliedBubbleRightLog > 0 &&
-      window.innerWidth <= appliedBubbleLeftLog + appliedBubbleRightLog + 32)
+    (appliedRoamLeftLog + appliedBubbleLeftLog + appliedBubbleRightLog > 0 &&
+      window.innerWidth <= appliedRoamLeftLog + appliedBubbleLeftLog + appliedBubbleRightLog + 32)
   ) {
     resetBubbleHeadroomCss();
   } else if (
     appliedBubbleHeadroomLog > 0 ||
+    appliedRoamLeftLog > 0 ||
     appliedBubbleLeftLog > 0 ||
     appliedBubbleRightLog > 0
   ) {
@@ -8168,6 +8226,7 @@ function disposeEngine2D(): void {
   old.onRenderFishingCatOverlay = null;
   old.onDrawCustomFishingArm = null;
   old.onAfterRender = null;
+  old.setRoamHost(null);
   old.stop();
   old.releaseCachedResources();
   canvas.width = 1;
@@ -8210,7 +8269,7 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       created.onNightLampReady = () => refreshNightLampOverlayAndHitRect();
       attachEngine2DAfterRender(created);
       if (isTauriRuntime && !isWin7Ulw) {
-        created.setRoamHost({ surface: ensureRoamSurface(), setApron: requestRoamApron, staysHome: isVisitSuppressingKnitting });
+        created.setRoamHost({ surface: ensureRoamSurface(), setApron: requestRoamApron, fitSurface: fitRoamSurface, staysHome: isVisitSuppressingKnitting });
       }
       lastTreatFedCount2d = 0;
       engine = created;
@@ -12180,7 +12239,7 @@ async function bootstrap(): Promise<void> {
     // once the cursor is outside the pet's local-gaze blend halo (dist > 0.82). Skip redundant
     // `onWindowCursor` calls & wakeRendering() while drafting/working far away from the pet (#152),
     // unless global `mouseMove` is silent (> 1.5s, e.g. missing XRecord) so eye tracking stays live.
-    const nearLocalGaze = appliedRoamLeftLog > 0 || Math.hypot(c.relX - 0.5, c.relY - 0.42) <= 0.9;
+    const nearLocalGaze = Boolean(engine?.isRoaming()) || Math.hypot(c.relX - 0.5, c.relY - 0.42) <= 0.9;
     const globalMouseSilent = performance.now() - lastGlobalMouseMoveAt > 1500;
     const needsWindowCursor =
       settings.eyeGazeMode === 'window' ||

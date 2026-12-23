@@ -334,6 +334,8 @@ export interface RoamHost {
   surface: HTMLCanvasElement;
   /** CSS px of extra window width wanted on the left of the pet stage (0 releases it). */
   setApron(cssPx: number): void;
+  /** Give the overlay this CSS size (window's left edge to the stage's right edge). */
+  fitSurface?(cssW: number, cssH: number): void;
   /** True while something else needs the cat in its seat (a visit, a co-op game). */
   staysHome?(): boolean;
 }
@@ -2425,7 +2427,6 @@ export class KuroCatEngine {
   private roamDecidedFor = -1;
   private roamPhaseAt = 0;
   private roamSwatGoneAt = 0;
-  private roamApronCss = -1;
   private catTopY = 82;
   private catBaseY = 308;
   private readonly catHeight = 226;
@@ -2914,6 +2915,8 @@ export class KuroCatEngine {
       this.canvas.width = nextW;
       this.canvas.height = nextH;
       this.clearGradCache();
+      // Resizing wipes the canvas; repaint now or an empty frame shows until the next tick.
+      if (this.running && !this.displaySleeping) this.render();
     }
     this.wakeAction();
   }
@@ -4421,7 +4424,10 @@ export class KuroCatEngine {
   // back and forth, then lie down somewhere within three keyboard widths. Typing calls it home.
 
   public setRoamHost(host: RoamHost | null): void {
-    if (!host) this.roamHome();
+    if (!host) {
+      this.roamHome();
+      this.roamRequestApron(false);
+    }
     this.roamHost = host;
     this.roamSurfaceCtx = host ? host.surface.getContext('2d') : null;
   }
@@ -4474,8 +4480,6 @@ export class KuroCatEngine {
       const need = 3 * this.kbWidth + 120 - (this.catHomeX - canvasLeft);
       css = need > 0 && k > 0 ? Math.ceil(need * k + 8) : 0;
     }
-    if (css === this.roamApronCss) return;
-    this.roamApronCss = css;
     host.setApron(css);
   }
 
@@ -4486,7 +4490,13 @@ export class KuroCatEngine {
     this.roamSpeed = 0;
     this.roamWaypoints = [];
     this.roamPhase = 'off';
-    this.roamRequestApron(false);
+    // Moving the native window edge can show for a frame, so the apron stays for the next walk.
+    if (!this.roamSupported()) this.roamRequestApron(false);
+  }
+
+  /** The 2D cat is out of its seat. */
+  public isRoaming(): boolean {
+    return this.roamPhase !== 'off';
   }
 
   private planRoam(): boolean {
@@ -4786,6 +4796,7 @@ export class KuroCatEngine {
       return null;
     }
     const rect = this.canvas.getBoundingClientRect();
+    host.fitSurface?.(rect.right, rect.height);
     const surf = host.surface.getBoundingClientRect();
     if (rect.width <= 0 || surf.width <= 0) return null;
     const pxPerCss = this.canvas.width / rect.width;

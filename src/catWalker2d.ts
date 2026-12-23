@@ -284,14 +284,14 @@ export function drawWalkingCat2D(ctx: CanvasRenderingContext2D, pose: WalkCatPos
   const hip = { x: -18 - 22 * stand - flex * 0.5, y: bodyY + 8 + croup };
 
   // The legs stand under the chest and the rump, not under the belly.
-  const foreLeg = { x: shoulder.x + 6 * stand, y: shoulder.y };
+  const foreLeg = { x: shoulder.x + 15 * stand, y: shoulder.y };
   const hindLeg = { x: hip.x - 7 * stand, y: hip.y };
 
   ctx.save();
 
   for (const spec of LEGS) {
     if (spec.near) continue;
-    drawLeg(ctx, spec, pose, spec.hind ? { x: hindLeg.x + 6, y: hip.y } : { x: foreLeg.x + 6, y: shoulder.y }, style);
+    drawLeg(ctx, spec, pose, spec.hind ? { x: hindLeg.x + 6, y: hip.y } : { x: foreLeg.x + 3, y: shoulder.y }, style);
   }
 
   // Tail: carried up and loosely curled while walking, streaming back on a run. The sway starts

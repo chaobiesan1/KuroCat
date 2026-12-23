@@ -226,6 +226,15 @@ struct HeadroomState {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BubbleSyncLog {
+    #[serde(flatten)]
+    insets: BubbleInsetsLog,
+    /// Share of `left` that belongs to the walking apron.
+    roam_left: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RoamApronLog {
     pub insets: BubbleInsetsLog,
     pub walk_left: f64,
@@ -971,7 +980,9 @@ pub(crate) fn reclamp_after_drag(app: &AppHandle) {
             return Ok(None);
         }
         let req_top = cur.log.top;
-        let req_horiz = cur.log.left + cur.log.right;
+        // `apply_headroom_on_main` adds the walking apron itself; asking for it here would double it.
+        let roam_log = f64::from(cur.roam_phys) / cur.dpi.max(0.1);
+        let req_horiz = (cur.log.left - roam_log).max(0.0) + cur.log.right;
         let prev_phys = cur.phys;
         let prev_log = cur.log;
 
@@ -1001,7 +1012,8 @@ pub(crate) fn reclamp_after_drag(app: &AppHandle) {
             ..actual
         };
         guard.log = synced;
-        Ok(Some(synced))
+        let roam_left = f64::from(guard.roam_phys) / guard.dpi.max(0.1);
+        Ok(Some(BubbleSyncLog { insets: synced, roam_left }))
     });
 
     if let Ok(Some(actual_log)) = res {
@@ -1058,6 +1070,8 @@ pub(crate) fn dpi_changed(app: &AppHandle, new_scale_factor: f64) {
         let mut guard = holder.0.lock().unwrap();
         let active = guard.phys.is_active() || guard.log.is_active();
         if active {
+            guard.roam_phys =
+                (f64::from(guard.roam_phys) / guard.dpi.max(0.1) * new_dpi).round() as i32;
             guard.phys = BubbleInsetsPhys {
                 top: (guard.log.top.max(0.0) * new_dpi).round() as i32,
                 left: (guard.log.left.max(0.0) * new_dpi).round() as i32,
