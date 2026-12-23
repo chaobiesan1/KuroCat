@@ -2709,7 +2709,7 @@ export class KuroCatEngine {
   private earLead = 1;
   private earGesture = 0;
   private earDuration = 0;
-  // A click somewhere on the screen: both ears swivel to it (-1 left .. 1 right), then drift back.
+  // A click somewhere on the screen: the ear on that side swivels to it (-1 left .. 1 right), then drifts back.
   private earSound = { at: -10000, dir: 0, gain: 0 };
   private earSwivelLeft = new Spring(0, 6.5, 0.6);
   private earSwivelRight = new Spring(0, 6.5, 0.6);
@@ -9556,13 +9556,14 @@ export class KuroCatEngine {
     const head = this.spinePoint(0.24, 0);
     const dx = relX * this.logicalW - head.x;
     const dy = relY * this.logicalH - head.y;
-    // The nearer to straight above or below, the less there is to turn to.
-    const dir = dx / Math.max(1, Math.hypot(dx, 45, dy * 0.6));
-    // Quick repeats soon stop being news, but the ears stay on them.
+    // The nearer to straight above or below, the less there is to turn to, but the ear always answers.
+    const turn = dx / Math.max(1, Math.hypot(dx, 45, dy * 0.6));
+    const dir = (dx < 0 ? -1 : 1) * Math.max(0.45, Math.abs(turn));
+    // Quick repeats soon stop being news, but the ear stays on them.
     const repeated = now - this.earSound.at < 1200 && Math.abs(dir - this.earSound.dir) < 0.4;
-    // Keep the original start so a fast clicker does not keep restarting the far ear's delay.
     this.earSound = { at: now, dir, gain: repeated ? Math.max(0.65, this.earSound.gain * 0.93) : 1 };
-    if (!repeated && !this.asleep) this.earPerkSpring.kick(0.9);
+    // No idle flick of the other ear while this one listens.
+    this.earNext = Math.max(this.earNext, now + 1700);
     this.wakeAction(now);
   }
 
@@ -9572,34 +9573,32 @@ export class KuroCatEngine {
       (1 - Math.min(1, this.crossAmount + this.groomAmount + this.scruffAmount + this.privacyClose));
     for (const side of [-1, 1] as const) {
       const spring = side < 0 ? this.earSwivelLeft : this.earSwivelRight;
-      const near = side * dir >= 0;
-      // The ear on that side snaps round first; its partner follows, and lets go first.
-      const age = now - at;
-      const holding = age < (near ? 1050 : 800);
-      const waiting = !near && age < 70 && Math.abs(spring.x) < 0.1;
-      const target = holding && !waiting ? dir * gain * calm : 0;
+      // Only the ear on the side of the sound turns; the other stays where it is.
+      const holding = side * dir > 0 && now - at < 1050;
+      const target = holding ? dir * gain * calm : 0;
       spring.hz = holding ? 6.5 : 1.7;
       spring.damping = holding ? 0.6 : 1;
       spring.step(target, dt);
     }
   }
 
-  /** Lean of an ear while it listens: out on the near side, in on the far side. */
+  /** How far an ear is turned out towards a sound on its own side. */
+  private earTurn(side: -1 | 1): number {
+    return side * (side < 0 ? this.earSwivelLeft : this.earSwivelRight).x;
+  }
+
   private earLean(side: -1 | 1): number {
-    const toward = side * (side < 0 ? this.earSwivelLeft : this.earSwivelRight).x;
-    return toward > 0 ? toward * 0.36 : toward * 0.24;
+    return this.earTurn(side) * 0.42;
   }
 
   /** An ear turned aside shows its cup edge-on, so it looks narrower. */
   private earNarrow(side: -1 | 1): number {
-    const toward = side * (side < 0 ? this.earSwivelLeft : this.earSwivelRight).x;
-    return 1 - Math.min(0.36, toward > 0 ? toward * 0.3 : -toward * 0.18);
+    return 1 - Math.max(0, Math.min(0.36, this.earTurn(side) * 0.3));
   }
 
   // A single ear turns toward a sound, double-flicks or leads its partner with a short delay.
   private updateEars(now: number, dt: number): void {
     this.stepEarSwivel(now, dt);
-    const hearing = Math.min(1, Math.max(Math.abs(this.earSwivelLeft.x), Math.abs(this.earSwivelRight.x)));
     if (now >= this.earNext) {
       this.earStart = now;
       this.earLead = Math.random() < 0.5 ? -1 : 1;
@@ -9609,7 +9608,8 @@ export class KuroCatEngine {
     }
     const u = (now - this.earStart) / Math.max(1, this.earDuration);
     const pulse = (t: number) => t > 0 && t < 1 ? Math.sin(Math.PI * t) ** 2 : 0;
-    const listen = (side: number) => {
+    const listen = (side: -1 | 1) => {
+      const hearing = Math.max(0, Math.min(1, this.earTurn(side)));
       const lead = side === this.earLead;
       const flick = this.earGesture === 0 ? (lead ? 0.48 : -0.10) * pulse(u)
         : this.earGesture === 1 ? (lead ? 0.42 * pulse(u * 2.4) + 0.28 * pulse((u - 0.5) * 2.7) : 0)
