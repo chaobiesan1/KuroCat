@@ -16,6 +16,10 @@ const MAX_HEADROOM_LOG: f64 = 360.0;
 /// bubbles at a comfortable ~280px readable width.
 const MAX_HORIZ_LOG: f64 = 220.0;
 
+/// Hard upper bound for the left-only apron the 2D cat walks into (logical CSS px).
+/// Three keyboard widths at the largest pet scale, plus the cat itself.
+const MAX_ROAM_LOG: f64 = 2600.0;
+
 static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
 
 pub(crate) fn init_main_thread() {
@@ -64,6 +68,19 @@ struct HeadroomState {
     log: BubbleInsetsLog,
     phys: BubbleInsetsPhys,
     epoch: u64,
+    /// Left-only walking apron requested by the 2D cat, added outside the bubble apron.
+    roam_req_log: f64,
+    /// Part of `phys.left` that belongs to the walking apron.
+    roam_phys: i32,
+    last_top_log: f64,
+    last_horiz_log: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RoamApronLog {
+    pub insets: BubbleInsetsLog,
+    pub walk_left: f64,
 }
 
 #[derive(Default)]
@@ -374,6 +391,14 @@ fn apply_headroom_on_main(
         work_right,
         req_horiz_phys,
     );
+    // The walking apron only grows to the left and never past the monitor's work area.
+    let roam_req_phys = if crate::handover_stage::is_active(app) || !cur.roam_req_log.is_finite() {
+        0
+    } else {
+        (cur.roam_req_log.clamp(0.0, MAX_ROAM_LOG) * dpi).round() as i32
+    };
+    let roam_phys = roam_req_phys.min((base_x - target_left_phys - work_left).max(0));
+    let target_left_phys = target_left_phys + roam_phys;
 
     let target_phys = BubbleInsetsPhys {
         top: target_top_phys,
@@ -390,12 +415,16 @@ fn apply_headroom_on_main(
             epoch: cur.epoch,
             stale: false,
         };
-        if (cur.log.base_width - base_width_log).abs() > 0.01
-            || (cur.log.base_height - base_height_log).abs() > 0.01
         {
             let mut guard = holder.0.lock().unwrap();
             if guard.epoch == cur.epoch && guard.phys == cur.phys {
-                guard.log = settled;
+                if (cur.log.base_width - base_width_log).abs() > 0.01
+                    || (cur.log.base_height - base_height_log).abs() > 0.01
+                {
+                    guard.log = settled;
+                }
+                guard.last_top_log = requested_top_log;
+                guard.last_horiz_log = requested_horiz_log;
             }
         }
         return Ok(settled);
@@ -461,6 +490,9 @@ fn apply_headroom_on_main(
     };
     guard.log = actual_log;
     guard.phys = actual_phys;
+    guard.roam_phys = roam_phys.min(actual_phys.left);
+    guard.last_top_log = requested_top_log;
+    guard.last_horiz_log = requested_horiz_log;
     Ok(actual_log)
 }
 
@@ -607,10 +639,65 @@ pub(crate) async fn set_agent_bubble_headroom(
     .map_err(|e| e.to_string())?
 }
 
+/// Widens (or restores) the pet window to the left so the 2D cat can walk along the desk.
+/// The bubble apron keeps its own request; this one is added outside it on the left.
+#[tauri::command]
+pub(crate) async fn set_roam_apron(app: AppHandle, left_log: f64) -> Result<RoamApronLog, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let holder = app.state::<BubbleHeadroom>();
+        if state.dragging.load(Ordering::Acquire) {
+            let cur = *holder.0.lock().unwrap();
+            return Ok(RoamApronLog {
+                insets: BubbleInsetsLog { epoch: cur.epoch, stale: true, ..cur.log },
+                walk_left: 0.0,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = left_log;
+            let cur = *holder.0.lock().unwrap();
+            Ok(RoamApronLog { insets: cur.log, walk_left: 0.0 })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(windows)]
+            if crate::win_needs_win7_ulw() {
+                let cur = *holder.0.lock().unwrap();
+                return Ok(RoamApronLog { insets: cur.log, walk_left: 0.0 });
+            }
+            {
+                let mut guard = holder.0.lock().unwrap();
+                guard.roam_req_log = if left_log.is_finite() { left_log.max(0.0) } else { 0.0 };
+            }
+            on_window_thread(&app, move |app| {
+                let (top, horiz) = {
+                    let g = app.state::<BubbleHeadroom>();
+                    let g = g.0.lock().unwrap();
+                    (g.last_top_log, g.last_horiz_log)
+                };
+                let insets = apply_headroom_on_main(app, top, horiz, None)?;
+                let g = app.state::<BubbleHeadroom>();
+                let g = g.0.lock().unwrap();
+                let dpi = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.scale_factor().ok())
+                    .unwrap_or(1.0)
+                    .max(0.1);
+                Ok(RoamApronLog { insets, walk_left: f64::from(g.roam_phys) / dpi })
+            })
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn bump_epoch(app: &AppHandle) -> (u64, bool) {
     let holder = app.state::<BubbleHeadroom>();
     let mut guard = holder.0.lock().unwrap();
     guard.epoch = guard.epoch.wrapping_add(1);
+    guard.roam_req_log = 0.0;
+    guard.roam_phys = 0;
     let active = guard.phys.is_active() || guard.log.is_active();
     (guard.epoch, active)
 }

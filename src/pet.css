@@ -63,6 +63,21 @@ html.win7-ulw-mode .kc-piano-rhythm-tip::after {
   background: transparent;
 }
 
+/* The walking 2D cat leaves its stage: a click-through overlay over the whole window. */
+#roam-canvas {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 100vw;
+  height: calc(100vh - var(--bubble-headroom, 0px));
+  pointer-events: none;
+  background: transparent;
+}
+
+#pet-canvas.hidden + #roam-canvas {
+  display: none;
+}
+
 #pet-canvas,
 #pet-canvas-3d {
   display: block;

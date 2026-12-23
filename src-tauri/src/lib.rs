@@ -10894,7 +10894,10 @@ fn start_hit_test_loop(
                 Duration::from_millis(45)
             };
             let gap_elapsed = last_cursor_emit.elapsed() >= min_emit_gap;
-            let near_local_gaze = (pet_rx - 0.5).hypot(pet_ry - 0.42) <= 0.95;
+            // The roaming canvas is outside the normal pet hit area. Keep sending
+            // cursor samples there, including the first sample after leaving.
+            let near_local_gaze = (pet_rx - 0.5).hypot(pet_ry - 0.42) <= 0.95
+                || (is_2d_stage && ins.left > 0 && cx >= win_x && cx < pet_x && (0.0..=1.0).contains(&pet_ry));
             let has_recent_global_mouse = input_hook::has_recent_global_mouse_emit(1_500);
 
             #[cfg(target_os = "linux")]
@@ -12835,6 +12838,7 @@ pub fn run() {
             handover_stage::begin_handover_stage,
             handover_stage::end_handover_stage,
             bubble_headroom::set_agent_bubble_headroom,
+            bubble_headroom::set_roam_apron,
             get_pause_hotkey_status,
             get_hud_hotkey_status,
             toggle_desktop_hud_mode,

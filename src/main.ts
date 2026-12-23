@@ -4434,6 +4434,12 @@ type BubbleHeadroomRequest = { top: number; horiz: number };
 
 let appliedBubbleHeadroomLog = 0;
 let appliedBubbleLeftLog = 0;
+/** Left window apron the walking 2D cat is using; it sits outside the bubble apron. */
+let appliedRoamLeftLog = 0;
+let roamApronInFlight = false;
+let roamApronQueued: number | null = null;
+let roamApronRequested = 0;
+let roamSurfaceEl: HTMLCanvasElement | null = null;
 let appliedBubbleRightLog = 0;
 let canonicalBaseStageW = 0;
 let canonicalBaseStageH = 0;
@@ -4467,8 +4473,9 @@ function updateCanonicalBaseStage(baseWidth?: number, baseHeight?: number): void
 }
 
 function syncBubblePadCssFromApplied(): void {
-  if (appliedBubbleLeftLog > 0 || appliedBubbleRightLog > 0) {
-    document.documentElement.style.setProperty('--bubble-pad-left', `${appliedBubbleLeftLog}px`);
+  const padLeft = appliedBubbleLeftLog + appliedRoamLeftLog;
+  if (padLeft > 0 || appliedBubbleRightLog > 0) {
+    document.documentElement.style.setProperty('--bubble-pad-left', `${padLeft}px`);
     document.documentElement.style.setProperty('--bubble-pad-right', `${appliedBubbleRightLog}px`);
   } else {
     document.documentElement.style.removeProperty('--bubble-pad-left');
@@ -4551,6 +4558,8 @@ function resetBubbleHeadroomCss(nextEpoch?: number): void {
   appliedBubbleHeadroomLog = 0;
   appliedBubbleLeftLog = 0;
   appliedBubbleRightLog = 0;
+  appliedRoamLeftLog = 0;
+  roamApronRequested = 0;
   canonicalBaseStageW = 0;
   canonicalBaseStageH = 0;
   lastBubbleReqTop = 0;
@@ -4574,7 +4583,7 @@ function applyBubbleHeadroomSync(raw: BubbleHeadroomInsets | null): void {
   if (nextEpoch < bubbleHeadroomEpoch) return;
 
   const nextTop = Number.isFinite(raw.top) && raw.top > 0 ? raw.top : 0;
-  const nextLeft = Number.isFinite(raw.left) && raw.left > 0 ? raw.left : 0;
+  const nextLeft = Number.isFinite(raw.left) && raw.left > 0 ? Math.max(0, raw.left - appliedRoamLeftLog) : 0;
   const nextRight = Number.isFinite(raw.right) && raw.right > 0 ? raw.right : 0;
 
   const insetsChanged =
@@ -4925,6 +4934,61 @@ function applyAgentBubbleStackPosition(): {
   return { neededHeadroomLog, neededHorizLog, visible: headroomWanted };
 }
 
+/** The overlay the 2D cat draws on while it walks outside its stage (full window, click-through). */
+function ensureRoamSurface(): HTMLCanvasElement {
+  if (roamSurfaceEl) return roamSurfaceEl;
+  const el = document.createElement('canvas');
+  el.id = 'roam-canvas';
+  el.setAttribute('aria-hidden', 'true');
+  canvas.insertAdjacentElement('afterend', el);
+  roamSurfaceEl = el;
+  return el;
+}
+
+/** Widen the native window to the left by `cssPx` (0 restores it) for the walking cat. */
+function requestRoamApron(cssPx: number): void {
+  if (!isTauriRuntime || isWin7Ulw) return;
+  const target = Math.max(0, Math.round(cssPx));
+  if (roamApronInFlight) {
+    roamApronQueued = target;
+    return;
+  }
+  if (target === roamApronRequested && Math.abs(target - appliedRoamLeftLog) < 2) return;
+  roamApronRequested = target;
+  roamApronInFlight = true;
+  // Keep the pet stage pinned to its spot while the window edge moves.
+  const baseStageW = Math.max(1, Math.round(getPetStageWidth()));
+  document.documentElement.style.setProperty('--bubble-stage-w', `${baseStageW}px`);
+  document.documentElement.style.setProperty(
+    '--bubble-pad-left',
+    `calc(100vw - ${baseStageW}px - ${appliedBubbleRightLog}px)`,
+  );
+  void invoke<{ insets: BubbleHeadroomInsets; walkLeft: number }>('set_roam_apron', { leftLog: target })
+    .then((res) => {
+      const ins = res?.insets;
+      if (!ins || ins.stale) return;
+      const walk = Number.isFinite(res.walkLeft) && res.walkLeft > 0 ? res.walkLeft : 0;
+      appliedRoamLeftLog = walk;
+      appliedBubbleHeadroomLog = Number.isFinite(ins.top) && ins.top > 0 ? ins.top : 0;
+      appliedBubbleLeftLog = Math.max(0, (Number.isFinite(ins.left) ? ins.left : 0) - walk);
+      appliedBubbleRightLog = Number.isFinite(ins.right) && ins.right > 0 ? ins.right : 0;
+      updateCanonicalBaseStage(ins.baseWidth, ins.baseHeight);
+      document.documentElement.style.setProperty('--bubble-headroom', `${appliedBubbleHeadroomLog}px`);
+    })
+    .catch(() => {})
+    .finally(() => {
+      roamApronInFlight = false;
+      syncBubblePadCssFromApplied();
+      clearTransientStageLocks();
+      engine?.resize();
+      refreshNightLampOverlayAndHitRect();
+      syncCompanionGiftHitRectToBackend();
+      const queued = roamApronQueued;
+      roamApronQueued = null;
+      if (queued !== null && queued !== roamApronRequested) requestRoamApron(queued);
+    });
+}
+
 function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
   if (!isTauriRuntime) return;
   const targetTop = Math.max(0, Math.round(req.top));
@@ -5030,10 +5094,10 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
       }
       updateCanonicalBaseStage(parsed.baseWidth, parsed.baseHeight);
       appliedBubbleHeadroomLog = parsed.top;
-      appliedBubbleLeftLog = parsed.left;
+      appliedBubbleLeftLog = Math.max(0, parsed.left - appliedRoamLeftLog);
       appliedBubbleRightLog = parsed.right;
       lastClampedReqTop = targetTop > 0 && parsed.top < targetTop - 1.5 ? targetTop : 0;
-      const appliedHorizTotal = parsed.left + parsed.right;
+      const appliedHorizTotal = appliedBubbleLeftLog + parsed.right;
       lastClampedReqHoriz = targetHoriz > 0 && appliedHorizTotal < targetHoriz - 1.5 ? targetHoriz : 0;
 
       document.documentElement.style.setProperty('--bubble-headroom', `${parsed.top}px`);
@@ -5845,6 +5909,9 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       created.onTreatUpdate = (st) => handleTreatEngineUpdate('2d', st);
       created.onNightLampReady = () => refreshNightLampOverlayAndHitRect();
       attachEngine2DAfterRender(created);
+      if (isTauriRuntime && !isWin7Ulw) {
+        created.setRoamHost({ surface: ensureRoamSurface(), setApron: requestRoamApron });
+      }
       lastTreatFedCount2d = 0;
       engine = created;
       // 開発時のみ: ブラウザから動作確認できるよう 2D エンジンを公開
@@ -8406,6 +8473,26 @@ async function bootstrap(): Promise<void> {
   let lastCatTapAt = 0;
   let lastAgentMouseInputAt = 0;
   let lastGlobalMouseMoveAt = 0;
+  let lastGlobalMouse: { x: number; y: number } | null = null;
+  // Clicks are heard wherever they land: turn the screen position into one relative to the cat.
+  const hearClickOnScreen = async (): Promise<void> => {
+    const at = lastGlobalMouse;
+    if (!at || !engine || (active3d && engine3d)) return;
+    try {
+      const win = await getCurrentWindow().innerPosition();
+      const dpr = window.devicePixelRatio || 1;
+      // The macOS hook reports points, the others physical pixels.
+      const unit = /Mac/i.test(navigator.userAgent) ? 1 : dpr;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) return;
+      engine.hearClick(
+        (at.x / unit - win.x / dpr - rect.left) / rect.width,
+        (at.y / unit - win.y / dpr - rect.top) / rect.height,
+      );
+    } catch {
+      // non-Tauri or window closing
+    }
+  };
   let lastPointerClientX = -1;
   let lastPointerClientY = -1;
   let lastKbKeyHover = false;
@@ -8639,6 +8726,7 @@ async function bootstrap(): Promise<void> {
         }
         const moveNow = performance.now();
         lastGlobalMouseMoveAt = moveNow;
+        if (Number.isFinite(p.x) && Number.isFinite(p.y)) lastGlobalMouse = { x: p.x, y: p.y };
         if (moveNow - lastAgentMouseInputAt >= 180) {
           lastAgentMouseInputAt = moveNow;
           agentCompanion.notifyRealUserInput();
@@ -8682,6 +8770,7 @@ async function bootstrap(): Promise<void> {
           break;
         }
         agentCompanion.notifyRealUserInput();
+        if (!privacyActive) void hearClickOnScreen();
         if (
           p.button === 'left' &&
           (!settings.clickThroughLocked || altOverride) &&
@@ -9298,7 +9387,7 @@ async function bootstrap(): Promise<void> {
     // once the cursor is outside the pet's local-gaze blend halo (dist > 0.82). Skip redundant
     // `onWindowCursor` calls & wakeRendering() while drafting/working far away from the pet (#152),
     // unless global `mouseMove` is silent (> 1.5s, e.g. missing XRecord) so eye tracking stays live.
-    const nearLocalGaze = Math.hypot(c.relX - 0.5, c.relY - 0.42) <= 0.9;
+    const nearLocalGaze = appliedRoamLeftLog > 0 || Math.hypot(c.relX - 0.5, c.relY - 0.42) <= 0.9;
     const globalMouseSilent = performance.now() - lastGlobalMouseMoveAt > 1500;
     const needsWindowCursor =
       settings.eyeGazeMode === 'window' ||
@@ -10331,6 +10420,7 @@ async function bootstrap(): Promise<void> {
     const useWin7Ulw = await invoke<boolean>('is_win7_ulw_mode');
     if (useWin7Ulw) {
       isWin7Ulw = true;
+      engine?.setRoamHost(null);
       applyPetOpacity(settings.opacity);
       activateRenderEngine();
       document.documentElement.classList.add('win7-ulw-mode');

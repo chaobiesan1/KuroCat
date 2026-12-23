@@ -41,6 +41,7 @@ import { drawSantaHat2D } from './knitting2dSantaHat';
 import { drawChristmasScarf2D } from './christmasScarf2d';
 import { PlazaSprite2DRenderer } from './plazaSprite2dRenderer';
 import { TailMotion2D } from './tailMotion2d';
+import { drawWalkingCat2D, walkStride2D, type WalkCatStyle } from './catWalker2d';
 
 /** 2D の寝姿。tilt=頭の傾き(rad, side 倍)、lean=上体の横倒れ(px, side 倍)、sink=沈み込み(px)、
  *  tail*=丸めた尻尾の位置(尻尾の付け根から px) */
@@ -325,6 +326,15 @@ const TAIL_PAT_WINDUP_GAP_MS = 260;
 // drawTail() blends between a near swan-neck arch and a far hip sweep over ~173px of tip travel; blending it
 // per keystroke flips the whole tail silhouette, so the blend factor is smoothed instead.
 const TAIL_CROSS_BLEND_RATE = 9;
+
+/** Lets the 2D cat leave its stage: a full-window canvas and a left apron on the native window. */
+export interface RoamHost {
+  surface: HTMLCanvasElement;
+  /** CSS px of extra window width wanted on the left of the pet stage (0 releases it). */
+  setApron(cssPx: number): void;
+}
+
+type RoamPhase = 'off' | 'rise' | 'walk' | 'pause' | 'pounce' | 'settle' | 'away' | 'wake' | 'leave' | 'run' | 'arrive';
 
 export class KuroCatEngine {
   private canvas: HTMLCanvasElement;
@@ -2043,6 +2053,8 @@ export class KuroCatEngine {
       this.mouseBaseX = this.kbCenterX + c * x - s * y;
       this.mouseBaseY = this.kbCenterY + s * x + c * y;
     }
+    this.catHomeX = this.catCenterX;
+    this.catCenterX = this.catHomeX + this.roamX;
     this.peekTransform = this.computePeekTransform2D();
   }
 
@@ -2369,6 +2381,31 @@ export class KuroCatEngine {
   private logicalH = 440;
   private lastStageCssW = 420;
   private catCenterX = 196;
+  // Roaming along the desk. catCenterX = catHomeX + roamX; roamX <= 0 (left of the keyboard seat).
+  private catHomeX = 196;
+  private roamX = 0;
+  private roamPhase: RoamPhase = 'off';
+  private roamHost: RoamHost | null = null;
+  private roamSurfaceCtx: CanvasRenderingContext2D | null = null;
+  private roamSurfaceLive = false;
+  /** 0 seated/lying front view, 1 walking profile. */
+  private roamView = 0;
+  private roamFacing: 1 | -1 = -1;
+  private roamBlend = 0;
+  private roamLayers?: CanvasRenderingContext2D[];
+  private roamSpeed = 0;
+  private roamGait = 0;
+  private roamRun = 0;
+  private roamLook = 0;
+  private roamSniff = 0;
+  private roamBlink = 0;
+  private roamNextBlinkAt = 0;
+  private roamWaypoints: number[] = [];
+  private roamPauseUntil = 0;
+  private roamDecidedFor = -1;
+  private roamPhaseAt = 0;
+  private roamSwatGoneAt = 0;
+  private roamApronCss = -1;
   private catTopY = 82;
   private catBaseY = 308;
   private readonly catHeight = 226;
@@ -2633,6 +2670,10 @@ export class KuroCatEngine {
   private earLead = 1;
   private earGesture = 0;
   private earDuration = 0;
+  // A click somewhere on the screen: both ears swivel to it (-1 left .. 1 right), then drift back.
+  private earSound = { at: -10000, dir: 0, gain: 0 };
+  private earSwivelLeft = new Spring(0, 6.5, 0.6);
+  private earSwivelRight = new Spring(0, 6.5, 0.6);
   private forcedWakeMood: 'grumpy' | 'yawn' | null = null;
 
   // Screen-edge peek mode (cat hides keyboard & torso off-edge, peeking ONLY its head & gripping paws!)
@@ -3285,6 +3326,7 @@ export class KuroCatEngine {
       Math.abs(this.nightLampLitAmount - lampLTarget2D) > 0.01 ||
       Math.abs(this.lampChainSwing) > 0.008 ||
       now < this.companionPurrUntil ||
+      (this.roamPhase !== 'off' && this.roamPhase !== 'away') ||
       this.fxParticles.some((fx) => fx.kind !== 'z');
     if (hasActiveAction) return 'action';
 
@@ -4196,6 +4238,396 @@ export class KuroCatEngine {
     };
   }
 
+
+  // ---------------------------------------------------------------------------------------------
+  // Roaming: instead of lying down in its seat, the idle cat may wander left along the desk,
+  // back and forth, then lie down somewhere within three keyboard widths. Typing calls it home.
+
+  public setRoamHost(host: RoamHost | null): void {
+    if (!host) this.roamHome();
+    this.roamHost = host;
+    this.roamSurfaceCtx = host ? host.surface.getContext('2d') : null;
+  }
+
+  private roamSupported(): boolean {
+    return Boolean(this.roamHost) && !this.embedded && !this.chromaKeyBg && !this.isAnimeSprite2DBreed() &&
+      !this.customSkin && (this.catBreed === 'black' || this.catBreed === 'ragdoll');
+  }
+
+  private roamSetPhase(phase: RoamPhase, now: number): void {
+    this.roamPhase = phase;
+    this.roamPhaseAt = now;
+  }
+
+  /** Logical units per CSS px are not fixed: the pet can be scaled, so measure the live mapping. */
+  private roamCssPerLogical(): number {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || this.canvas.width <= 0) return 0;
+    const { uniformScale } = this.getViewportTransform();
+    return uniformScale / (this.canvas.width / rect.width);
+  }
+
+  /** The leftmost centre the cat may take so its body stays inside the window. */
+  private roamMinX(): number {
+    const host = this.roamHost;
+    const k = this.roamCssPerLogical();
+    if (!host || k <= 0) return this.catHomeX;
+    const rect = this.canvas.getBoundingClientRect();
+    const surf = host.surface.getBoundingClientRect();
+    const { offsetX } = this.getViewportTransform();
+    const pxPerCss = this.canvas.width / rect.width;
+    const leftEdge = (surf.left - rect.left - offsetX / pxPerCss) / k;
+    return leftEdge + 120;
+  }
+
+  private roamRequestApron(on: boolean): void {
+    const host = this.roamHost;
+    if (!host) return;
+    let css = 0;
+    if (on) {
+      const k = this.roamCssPerLogical();
+      const { offsetX, uniformScale } = this.getViewportTransform();
+      const canvasLeft = -offsetX / Math.max(1e-3, uniformScale);
+      const need = 3 * this.kbWidth + 120 - (this.catHomeX - canvasLeft);
+      css = need > 0 && k > 0 ? Math.ceil(need * k + 8) : 0;
+    }
+    if (css === this.roamApronCss) return;
+    this.roamApronCss = css;
+    host.setApron(css);
+  }
+
+  private roamHome(): void {
+    this.roamX = this.roamBlend = this.roamRun = 0;
+    this.catCenterX = this.catHomeX;
+    this.roamView = 0;
+    this.roamSpeed = 0;
+    this.roamWaypoints = [];
+    this.roamPhase = 'off';
+    this.roamRequestApron(false);
+  }
+
+  private planRoam(): boolean {
+    const kb = this.kbWidth;
+    const home = this.catHomeX;
+    const minX = Math.max(this.roamMinX(), home - 3 * kb);
+    if (home - minX < 0.6 * kb) return false;
+    const rnd = (a: number, b: number) => a + Math.random() * Math.max(0, b - a);
+    const near = home - 0.2 * kb;
+    const pts: number[] = [];
+    let x = home;
+    const legs = Math.floor(Math.random() * 4);
+    for (let i = 0; i < legs; i++) {
+      // Out further, then partly back: real cats wander, check something, change their mind.
+      x = i % 2 === 0
+        ? rnd(minX, Math.min(near, x - 0.35 * kb))
+        : Math.min(near, x + rnd(0.3, 1.1) * kb);
+      x = Math.max(minX, Math.min(near, x));
+      if (pts.length === 0 || Math.abs(pts[pts.length - 1] - x) > 0.2 * kb) pts.push(x);
+    }
+    let last = rnd(minX, home - 0.5 * kb);
+    if (pts.length && Math.abs(pts[pts.length - 1] - last) < 0.2 * kb) {
+      last = Math.max(minX, Math.min(home - 0.5 * kb, last - Math.sign(pts[pts.length - 1] - last || 1) * 0.3 * kb));
+    }
+    pts.push(last);
+    this.roamWaypoints = pts.map(p => p - home);
+    return true;
+  }
+
+  private canReachMouse(): boolean {
+    return this.roamPhase === 'off';
+  }
+
+  private roamOnKey(now: number): void {
+    const p = this.roamPhase;
+    if (p === 'off' || p === 'leave' || p === 'run' || p === 'arrive' || p === 'wake') return;
+    this.cursorSwat = null;
+    this.pendingSwat = null;
+    // Asleep: wake with the usual stretch and yawn first (onKeyDown wakes it), then run.
+    this.roamSetPhase(this.asleep || this.sleepAmount > 0.3 ? 'wake' : 'leave', now);
+  }
+
+  private maybeStartRoam(now: number): void {
+    if (!this.roamSupported() || this.asleep || this.prone > 0.05 || this.lastInputAt === this.roamDecidedFor) return;
+    const idleMs = now - this.lastInputAt;
+    if (idleMs < 7600 || now - this.lastAnyKeyAt < 1500 || this.heldKeys.size > 0) return;
+    if (this.privacyMode || this.fishing2dHook || this.gamepadActive || this.tabletActive || this.treatActive ||
+        this.isDragging || this.agentThinking || this.cursorSwat || this.idleAct || this.pad.points.length ||
+        this.mouseLeftDown || this.mouseRightDown || this.mouseMiddleDown || this.peekAmount > 0.05 ||
+        this.scruffAmount > 0.05 || this.isCross) return;
+    this.roamDecidedFor = this.lastInputAt;
+    // Lying down in the seat stays just as likely as going for a walk first.
+    if (Math.random() >= 0.5) return;
+    this.roamRequestApron(true);
+    this.roamSetPhase('rise', now);
+  }
+
+  private updateRoam(dt: number, now: number): void {
+    if (this.roamPhase === 'off') {
+      this.maybeStartRoam(now);
+    } else if (this.isDragging || !this.roamSupported()) {
+      this.roamHome();
+    } else if (
+      (this.privacyMode || this.fishing2dHook || this.gamepadActive || this.tabletActive || this.treatActive) &&
+      this.roamPhase !== 'leave' && this.roamPhase !== 'run' && this.roamPhase !== 'arrive'
+    ) {
+      this.roamSetPhase(this.asleep ? 'wake' : 'leave', now);
+    }
+
+    const kb = this.kbWidth;
+    const walkV = 0.42 * kb;
+    const runV = 2.6 * kb;
+    let wantSpeed = 0;
+    let wantRun = 0;
+    let look = 0;
+    let sniff = 0;
+    switch (this.roamPhase) {
+      case 'rise':
+        // Up from the seat, a beat to choose a direction, then off.
+        if (this.prone < 0.08 && now - this.roamPhaseAt > 450) {
+          if (!this.planRoam()) {
+            this.roamHome();
+            break;
+          }
+          this.roamFacing = this.roamWaypoints[0] < this.roamX ? -1 : 1;
+          this.roamView = 1;
+          this.roamSetPhase('walk', now);
+        }
+        break;
+      case 'walk': {
+        if (this.cursorSwat) {
+          this.roamView = 0;
+          this.cursorSwat.start = now + 235 * this.roamBlend;
+          this.roamSpeed = 0;
+          this.roamSwatGoneAt = 0;
+          this.roamSetPhase('pounce', now);
+          break;
+        }
+        const target = this.roamWaypoints[0];
+        if (target === undefined) {
+          this.roamView = 0;
+          this.roamSetPhase('settle', now);
+          break;
+        }
+        const dir = target < this.roamX ? -1 : 1;
+        if (target !== this.roamX && dir !== this.roamFacing) this.roamFacing = dir;
+        const dist = Math.abs(target - this.roamX);
+        // Ease into each stop instead of halting on the spot.
+        wantSpeed = Math.min(walkV, Math.sqrt(2 * 1.6 * walkV * dist) + 4);
+        look = 0.2;
+        if (dist < 1.5) {
+          // Every stop is the ordinary seated cat: before turning round, and before lying down.
+          this.roamX = target;
+          this.roamSpeed = 0;
+          this.roamWaypoints.shift();
+          this.roamView = 0;
+          if (!this.roamWaypoints.length) {
+            this.roamPauseUntil = now + 700 + Math.random() * 700;
+            this.roamSetPhase('settle', now);
+          } else {
+            this.roamPauseUntil = now + 600 + Math.random() * 1600;
+            this.roamSetPhase('pause', now);
+          }
+        }
+        break;
+      }
+      case 'pause':
+        if (this.cursorSwat) {
+          this.roamSwatGoneAt = 0;
+          this.roamSetPhase('pounce', now);
+          break;
+        }
+        if (now >= this.roamPauseUntil && this.roamWaypoints.length) {
+          this.roamFacing = this.roamWaypoints[0] < this.roamX ? -1 : 1;
+          this.roamView = 1;
+          this.roamSetPhase('walk', now);
+        }
+        break;
+      case 'pounce':
+        // Stop and bat at a cursor that came by; carry on once it has gone.
+        if (this.cursorSwat) {
+          this.roamSwatGoneAt = 0;
+        } else if (!this.roamSwatGoneAt) {
+          this.roamSwatGoneAt = now;
+        } else if (now - this.roamSwatGoneAt > 450) {
+          this.roamPauseUntil = now + 250;
+          this.roamSetPhase(this.roamWaypoints.length ? 'pause' : 'settle', now);
+        }
+        break;
+      case 'settle':
+        if (this.cursorSwat) this.roamPauseUntil = Math.max(this.roamPauseUntil, now + 400);
+        if (now >= this.roamPauseUntil) this.roamSetPhase('away', now);
+        break;
+      case 'wake':
+        if (!this.asleep && this.sleepAmount < 0.15 && !this.wakeRoutineActive) this.roamSetPhase('leave', now);
+        break;
+      case 'leave':
+        // Sit up and stop for a moment, then turn and run.
+        this.roamView = 0;
+        this.roamSpeed = 0;
+        if (this.roamBlend === 0 && this.prone < 0.3 && this.sideWeight < 0.3 && this.curlWeight < 0.3 && now - this.roamPhaseAt > 160) {
+          this.roamFacing = 1;
+          this.roamView = 1;
+          this.roamWaypoints = [];
+          this.roamSetPhase('run', now);
+        }
+        break;
+      case 'run': {
+        wantRun = 1;
+        const dist = -this.roamX;
+        wantSpeed = Math.min(runV, Math.sqrt(2 * 5 * runV * Math.max(0, dist)) + 30);
+        if (dist < 2) {
+          this.roamX = 0;
+          this.roamSpeed = 0;
+          this.roamView = 0;
+          this.roamSetPhase('arrive', now);
+        }
+        break;
+      }
+      case 'arrive':
+        if (!this.roamBlend) this.roamHome();
+        break;
+      default:
+        break;
+    }
+
+    const running = this.roamPhase === 'run';
+    const traveling = running || this.roamPhase === 'walk';
+    const duration = this.roamPhase === 'pounce' ? 0.24 : running || this.roamPhase === 'arrive' ? 0.28 : 0.42;
+    this.roamBlend = Math.max(0, Math.min(1, this.roamBlend + (this.roamView ? dt : -dt) / duration));
+    const before = this.roamX;
+    if (!traveling || this.roamBlend < 0.45) wantSpeed = 0;
+    // Accelerate after shifting weight to the front paws.
+    const accel = this.roamPhase === 'run' ? 6 * runV : 2.2 * walkV;
+    const dv = wantSpeed - this.roamSpeed;
+    this.roamSpeed += Math.max(-accel * dt * 1.6, Math.min(accel * dt, dv));
+    if (this.roamPhase !== 'walk' && this.roamPhase !== 'run') this.roamSpeed = Math.max(0, this.roamSpeed - accel * dt * 2);
+    if (this.roamView >= 0.5 && this.roamSpeed > 0) {
+      this.roamX = Math.min(0, this.roamX + this.roamFacing * this.roamSpeed * dt);
+      const target = this.roamPhase === 'walk' ? this.roamWaypoints[0] : this.roamPhase === 'run' ? 0 : undefined;
+      if (target !== undefined && (this.roamFacing < 0 ? this.roamX < target : this.roamX > target)) this.roamX = target;
+    }
+    const k = 1 - Math.exp(-8 * dt);
+    this.roamRun += (wantRun - this.roamRun) * (1 - Math.exp(-10 * dt));
+    this.roamLook += (look - this.roamLook) * k;
+    this.roamSniff += (sniff - this.roamSniff) * k;
+    const strideLen = 1.14 * walkStride2D(this.roamRun) * this.roamStep();
+    this.roamGait = (this.roamGait + Math.abs(this.roamX - before) / strideLen) % 1;
+    if (now >= this.roamNextBlinkAt) {
+      this.roamNextBlinkAt = now + 2200 + Math.random() * 3800;
+      this.roamBlink = 1;
+    }
+    this.roamBlink = Math.max(0, this.roamBlink - dt * 7);
+    if (this.roamPhase !== 'off') {
+      // The apron can be taken back (rescale, monitor change): keep the cat inside the window.
+      const lo = Math.min(0, this.roamMinX() - this.catHomeX);
+      if (this.roamX < lo) this.roamX = lo;
+      for (let i = 0; i < this.roamWaypoints.length; i++) this.roamWaypoints[i] = Math.max(lo, this.roamWaypoints[i]);
+    }
+    this.catCenterX = this.catHomeX + this.roamX;
+  }
+
+  /** Slow steps are short steps: the paws keep matching the ground while speeding up or stopping. */
+  private roamStep(): number {
+    const pace = Math.min(1, this.roamSpeed / (0.42 * this.kbWidth));
+    return 0.5 + 0.5 * Math.max(pace, this.roamRun);
+  }
+
+  private drawRoamWalker(ctx: CanvasRenderingContext2D, breath: number, purrShift: number): void {
+    const rag = this.catBreed === 'ragdoll';
+    const style: WalkCatStyle = rag
+      ? { fur: '#f5efe6', farFur: '#e3dbcf', ink: 'rgba(93,81,72,0.80)', eye: '#46a0fa', pupil: '#212533', points: '#948276' }
+      : { fur: '#141314', farFur: '#0a090a', ink: 'rgba(210,212,216,0.62)', eye: '#d4f044', pupil: '#141314' };
+    style.collar = null;
+    const walkV = 0.42 * this.kbWidth;
+    // The profile body is drawn a little larger so it carries the seated cat's big head.
+    const bodyScale = 1.14;
+    const gx = this.catCenterX;
+    const gy = this.catBaseY;
+    ctx.save();
+    ctx.translate(gx, gy);
+    ctx.scale(bodyScale, bodyScale);
+    ctx.translate(-gx, -gy);
+    const hc = this.spinePoint(0.24, breath);
+    const raw = drawWalkingCat2D(ctx, {
+      x: gx,
+      groundY: gy,
+      facing: this.roamFacing,
+      phase: this.roamGait,
+      run: this.roamRun,
+      moving: Math.min(1, this.roamSpeed / (0.48 * walkV)),
+      step: this.roamStep(),
+      turn: this.roamBlend * this.roamBlend * (3 - 2 * this.roamBlend),
+      look: this.roamLook,
+      sniff: this.roamSniff,
+      blink: 0,
+      time: this.elapsed,
+      headless: true,
+      seatedHead: { x: (hc.x - gx) * this.roamFacing / bodyScale, y: (hc.y - gy) / bodyScale },
+    }, style);
+    ctx.restore();
+    const head = { x: gx + (raw.x - gx) * bodyScale, y: gy + (raw.y - gy) * bodyScale };
+
+    // The head is the seated cat's own (same face, ears, blinks and expressions), cut off under
+    // the cheeks with a rounded chin and set on the walking body; its collar covers the seam.
+    const neck = this.spinePoint(0.38, breath);
+    const chinDepth = neck.y - hc.y + 6;
+    ctx.save();
+    ctx.translate(head.x - hc.x, head.y - hc.y);
+    ctx.save();
+    const clip = new Path2D();
+    clip.moveTo(hc.x - 200, hc.y - 400);
+    clip.lineTo(hc.x + 200, hc.y - 400);
+    clip.lineTo(hc.x + 200, hc.y);
+    clip.lineTo(hc.x + 66, hc.y);
+    clip.ellipse(hc.x, hc.y, 66, chinDepth, 0, 0, Math.PI);
+    clip.lineTo(hc.x - 200, hc.y);
+    clip.closePath();
+    ctx.clip(clip);
+    this.drawCatBody(ctx, breath, purrShift);
+    ctx.restore();
+    if (this.nameTag2d.isCollarActive()) {
+      const chub = this.customSkin?.contour.bodyChubbiness ?? 1.0;
+      this.nameTag2d.drawCollarTag(ctx, neck.x + purrShift, neck.y - 2, 50 * chub, this.headTilt * 0.32, 0, 0);
+    }
+    ctx.restore();
+  }
+
+  /** While roaming, draw on the full-window surface so the cat can leave the stage. */
+  private beginRoamSurface(): { ctx: CanvasRenderingContext2D; w: number; h: number; dx: number; dy: number } | null {
+    const host = this.roamHost;
+    const sctx = this.roamSurfaceCtx;
+    if (!host || !sctx || this.roamPhase === 'off') {
+      if (this.roamSurfaceLive && host && sctx) sctx.clearRect(0, 0, host.surface.width, host.surface.height);
+      this.roamSurfaceLive = false;
+      return null;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    const surf = host.surface.getBoundingClientRect();
+    if (rect.width <= 0 || surf.width <= 0) return null;
+    const pxPerCss = this.canvas.width / rect.width;
+    const w = Math.round(surf.width * pxPerCss);
+    const h = Math.round(surf.height * pxPerCss);
+    if (host.surface.width !== w || host.surface.height !== h) {
+      host.surface.width = w;
+      host.surface.height = h;
+    }
+    if (!this.roamSurfaceLive) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.roamSurfaceLive = true;
+    }
+    return { ctx: sctx, w, h, dx: (rect.left - surf.left) * pxPerCss, dy: (rect.top - surf.top) * pxPerCss };
+  }
+
+
+  private pronePawCanReach(paw: PawState, x: number, y: number): boolean {
+    const side = paw.side === 'left' ? -1 : 1;
+    const sh = this.getPointerShoulder(paw, 0);
+    if (Math.hypot(x - sh.x, y - sh.y) > 150) return false;
+    const head = this.spinePoint(0.24, 0);
+    if (Math.abs(x - head.x) < 62 && y > head.y - 52) return true;
+    return !(y < head.y + 40 && side * (x - head.x) < 0);
+  }
+
   // A lying cat cannot reach over its own head. A cursor on the face is caught with both
   // paws in front of it; beside the face, the far paw stays on its own side.
   private keepPronePawOffFace(target: Vec2, sideSign: number, catchX: number): Vec2 {
@@ -4258,6 +4690,7 @@ export class KuroCatEngine {
     const now = performance.now();
     const spec = resolveKeyByVk(vk, this.keyboardLayout);
     if (!spec) return;
+    this.roamOnKey(now);
     this.pendingSwat = null;
     this.cursorSwat = null;
     if (fromDirectClick && !repeat) {
@@ -4273,6 +4706,13 @@ export class KuroCatEngine {
       anim.pressed = true;
       anim.pressAmount = 1;
       anim.lastHitAt = now;
+    }
+
+    // Keep physical key feedback and wake-up, but never aim a limb across the desk.
+    if (this.roamPhase !== 'off') {
+      this.lastAnyKeyAt = now;
+      if (!synthetic) this.lastRealKeyAt = now;
+      return;
     }
 
     if (repeat) {
@@ -4568,6 +5008,7 @@ export class KuroCatEngine {
     if (!this.embedded) {
       this.recordPointerSpeed(nx, ny, now);
     }
+    if (!this.canReachMouse()) return;
     if (this.pad.enabled && !this.tabletActive) {
       this.pad.onPointerMove(nx, ny, now);
     }
@@ -4631,7 +5072,8 @@ export class KuroCatEngine {
 
   public onMouseDown(button: string, point?: PadPoint): void {
     if (this.fishing2dHook) return;
-    // A prone cat answers clicks with its paw and stays lying down.
+    // A prone cat answers clicks with its paw and stays lying down; one too far away ignores them.
+    if (!this.canReachMouse()) return;
     const resting = this.keepsRestingOnMouse();
     this.cursorSwat = null;
     this.pendingSwat = null;
@@ -4697,6 +5139,7 @@ export class KuroCatEngine {
 
   public onMouseWheel(delta = 0): void {
     if (this.fishing2dHook) return;
+    if (!this.canReachMouse()) return;
     const resting = this.keepsRestingOnMouse();
     if (!this.mouseVisible && !this.tabletActive) return;
     const now = performance.now();
@@ -4775,7 +5218,9 @@ export class KuroCatEngine {
       !this.mouseLeftDown && !this.mouseRightDown && !this.mouseMiddleDown &&
       !this.heldKeys.size && !this.catTail.heldVks.size && now - this.lastAnyKeyAt > 450 &&
       !this.isCross && this.petEnergy < 0.15 && this.chinAmount < 0.1 && now >= this.boopUntil &&
-      !this.tailPickerActive && this.lampPawWeight < 0.05;
+      !this.tailPickerActive && this.lampPawWeight < 0.05 &&
+      (this.roamPhase === 'off' || this.roamPhase === 'away' || this.roamPhase === 'walk' ||
+        this.roamPhase === 'pause' || this.roamPhase === 'pounce');
   }
 
   private inSwatRange(x: number, y: number): boolean {
@@ -4783,6 +5228,7 @@ export class KuroCatEngine {
     if (y < this.catBaseY && distance <= (this.swattedThisVisit ? 1.10 : 1)) {
       return true;
     }
+    if (this.roamPhase !== 'off') return false;
     const keyboard = this.toKeyboardLocal(x, y);
     return Math.abs(keyboard.y) <= this.kbHeight / 2 &&
       Math.abs(keyboard.x) <= this.kbWidth * this.deskWidthScale(keyboard.y) / 2;
@@ -5091,6 +5537,7 @@ export class KuroCatEngine {
 
   private update(dt: number, now: number): void {
     this.elapsed += dt;
+    this.updateRoam(dt, now);
     if (this.santaHatVisible) {
       this.santaHatPhase = (this.santaHatPhase + dt * 2.2) % (Math.PI * 2);
     }
@@ -5150,6 +5597,10 @@ export class KuroCatEngine {
 
     const mLerp = 1 - Math.exp(-28 * dt);
     const prevMouseX = this.mouseOffsetX;
+    if (!this.canReachMouse()) {
+      this.mouseTargetOffsetX = this.mouseOffsetX;
+      this.mouseTargetOffsetY = this.mouseOffsetY;
+    }
     this.mouseOffsetX += (this.mouseTargetOffsetX - this.mouseOffsetX) * mLerp;
     this.mouseOffsetY += (this.mouseTargetOffsetY - this.mouseOffsetY) * mLerp;
     if (this.mouseStyle === 'critter' && !this.pad.enabled) {
@@ -5367,7 +5818,9 @@ export class KuroCatEngine {
     const sleepAfterMs = this.embedded ? 20_000 : 28_000;
     if (this.cursorSwat && !this.keepsRestingOnMouse()) this.lastInputAt = now;
     const idleMs = now - this.lastInputAt;
+    const roamUp = this.roamPhase !== 'off' && this.roamPhase !== 'away';
     const blockingSleep =
+      roamUp ||
       this.cursorSwat !== null ||
       this.agentThinking ||
       scruffWanted ||
@@ -5392,7 +5845,9 @@ export class KuroCatEngine {
     this.updateSleepPose(now, dt);
 
     // Settle onto the forepaws while still awake. Keep the chest low through sleep entry.
-    const relax = isCatMode && (idleMs >= 8000 || this.idleAct?.kind === 'doze' || this.idleAct?.loafGroom) && !this.asleep && !this.privacyMode &&
+    const relax = !roamUp && isCatMode &&
+      (idleMs >= 8000 || this.roamPhase === 'away' || this.idleAct?.kind === 'doze' || this.idleAct?.loafGroom) &&
+      !this.asleep && !this.privacyMode &&
       !this.gamepadActive && !fishing2dLocked && !this.isCross && !isTypingRecently &&
       !this.agentThinking && !scruffWanted && !dizzyActive && !peekWanted && !boopActive &&
       !chinActive && !this.treatActive && this.petEnergy < 0.15 && !this.pad.points.length &&
@@ -5400,7 +5855,7 @@ export class KuroCatEngine {
       (!this.idleAct || this.idleAct.loafGroom || !['stretch', 'groom', 'knead', 'cheer', 'wave'].includes(this.idleAct.kind));
     // The cat can doze off without unfolding its paws or sitting back up.
     const restTarget = relax || (wantSleep && this.sleepPose === 'loaf') ? 1 : 0;
-    const restRate = relax ? 1.85 : wantSleep ? 1.5 : 7.5;
+    const restRate = relax ? 1.85 : wantSleep ? 1.5 : this.roamPhase === 'leave' ? 11 : 7.5;
     this.prone += (restTarget - this.prone) * (1 - Math.exp(-restRate * dt));
     if (Math.abs(this.prone - restTarget) < 0.002) this.prone = restTarget;
 
@@ -5517,6 +5972,7 @@ export class KuroCatEngine {
       this.pointerSamples.reduce((acc, s) => acc + s.dist, 0) / 0.22;
     const canTriggerCurious =
       isCatMode &&
+      !roamUp &&
       !this.asleep &&
       !this.keepsRestingOnMouse() &&
       !this.privacyMode &&
@@ -5625,6 +6081,7 @@ export class KuroCatEngine {
       !this.agentThinking &&
       !this.idleAct &&
       !this.cursorSwat &&
+      !roamUp &&
       !this.asleep &&
       !this.privacyMode &&
       !scruffWanted &&
@@ -6496,9 +6953,10 @@ export class KuroCatEngine {
   private updatePaw(paw: PawState, dt: number, now: number): void {
     const liveMouseX = this.mouseBaseX + this.mouseOffsetX;
     const liveMouseY = this.mouseBaseY + this.mouseOffsetY;
-    const heldKey = this.latestHeldKeyFor(paw.side);
+    const heldKey = this.roamPhase !== 'off' ? null : this.latestHeldKeyFor(paw.side);
     const sideSign = paw.side === 'left' ? -1 : 1;
     const act = this.idleAct;
+    if (paw.mode === 'mouse' && !this.canReachMouse()) paw.mode = 'idle';
     const actU = act ? Math.max(0, Math.min(1, (now - act.t0) / act.dur)) : 0;
 
     // Special posture overrides: privacy paw-over-eyes > scruffed dangle > edge-peek grip > groom face-wash > gamepad > stretch > knead
@@ -6649,6 +7107,10 @@ export class KuroCatEngine {
         x: headPt.x + lx * cos - ly * sin,
         y: headPt.y + lx * sin + ly * cos,
       };
+    } else if (this.cursorSwat && !heldKey && this.prone > 0.5 &&
+        !this.pronePawCanReach(paw, this.cursorSwat.x, this.cursorSwat.y)) {
+      // Lying down, a paw that cannot get there stays where it is.
+      paw.mode = 'idle';
     } else if (this.cursorSwat && !heldKey) {
       const swat = this.cursorSwat;
       const elapsed = Math.max(0, now - swat.start);
@@ -6673,7 +7135,7 @@ export class KuroCatEngine {
         scoopY = 2 + 9 * spread;
         contact = phase >= 94 && phase < 125;
       }
-      const room = Math.max(14, (sideSign < 0 ? swat.x : this.logicalW - swat.x) - 17);
+      const room = Math.max(14, (sideSign < 0 ? swat.x - (this.roamPhase === 'off' ? 0 : this.roamMinX() - 120) : this.logicalW - swat.x) - 17);
       const shoulder = this.getPointerShoulder(paw, 0);
       const tuckX = this.catCenterX + sideSign * 20;
       const startX = tuckX + (shoulder.x - tuckX) * this.prone;
@@ -6895,9 +7357,10 @@ export class KuroCatEngine {
   // ---- High-fidelity true-scale rendering ----
 
   private render(): void {
-    const ctx = this.ctx;
-    const cw = this.canvas.width;
-    const ch = this.canvas.height;
+    const surface = this.beginRoamSurface();
+    let ctx = surface ? surface.ctx : this.ctx;
+    const cw = surface ? surface.w : this.canvas.width;
+    const ch = surface ? surface.h : this.canvas.height;
     if (this.chromaKeyBg) {
       ctx.fillStyle = this.chromaKeyBg;
       ctx.fillRect(0, 0, cw, ch);
@@ -6906,6 +7369,7 @@ export class KuroCatEngine {
     }
 
     ctx.save();
+    if (surface) ctx.translate(surface.dx, surface.dy);
     const { offsetX, offsetY, uniformScale } = this.getViewportTransform();
     ctx.translate(offsetX, offsetY);
     ctx.scale(uniformScale, uniformScale);
@@ -7286,6 +7750,33 @@ export class KuroCatEngine {
       ctx.translate(-pivotX, -pivotY);
     }
 
+    // A walking cat is drawn in profile in place of the seated layers.
+    const t = this.roamBlend;
+    const handoff = Math.min(1, t / 0.32);
+    const mix = handoff * handoff * (3 - 2 * handoff);
+    const scene = ctx;
+    const cx = this.catCenterX, cy = this.catBaseY;
+    if (mix === 1) this.drawRoamWalker(ctx, breath, purrShift);
+    if (mix > 0 && mix < 1) {
+      // Composite whole poses so fur, eyes and outlines share one opacity.
+      this.roamLayers ??= [0, 1].map(() => {
+        const layer = document.createElement('canvas');
+        layer.width = 720;
+        layer.height = 600;
+        return layer.getContext('2d')!;
+      });
+      for (const layer of this.roamLayers) {
+        layer.setTransform(2, 0, 0, 2, 360 - 2 * cx, 540 - 2 * cy);
+        layer.clearRect(cx - 180, cy - 270, 360, 300);
+      }
+      this.drawRoamWalker(this.roamLayers[1], breath, purrShift);
+      ctx = this.roamLayers[0];
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.translate(54 * t * t * this.roamFacing, 4 * t);
+      ctx.translate(-cx, -cy);
+    }
+    if (mix < 1) {
     // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
     if (peekP < 0.55) {
       ctx.save();
@@ -7425,6 +7916,20 @@ export class KuroCatEngine {
         drawSantaHat2D(ctx, cx, cy - 8, this.headTilt, this.santaHatPhase, 1.02);
       }
       this.drawCatAliveFx(ctx, performance.now(), breath);
+    }
+    }
+    if (ctx !== scene) {
+      ctx.restore();
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.globalAlpha = mix;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(cx - 180, cy - 270, 360, 300);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.drawImage(this.roamLayers![1].canvas, cx - 180, cy - 270, 360, 300);
+      ctx.restore();
+      scene.drawImage(ctx.canvas, cx - 180, cy - 270, 360, 300);
+      ctx = scene;
     }
     ctx.restore();
 
@@ -8768,8 +9273,57 @@ export class KuroCatEngine {
     ctx.restore();
   }
 
+  /** A mouse click heard at a spot given relative to the pet canvas (0..1 inside, any value outside). */
+  public hearClick(relX: number, relY: number): void {
+    if (this.fishing2dHook || this.isAnimeSprite2DBreed() || !Number.isFinite(relX + relY)) return;
+    const now = performance.now();
+    const head = this.spinePoint(0.24, 0);
+    const dx = relX * this.logicalW - head.x;
+    const dy = relY * this.logicalH - head.y;
+    // The nearer to straight above or below, the less there is to turn to.
+    const dir = dx / Math.max(1, Math.hypot(dx, 45, dy * 0.6));
+    // Quick repeats soon stop being news, but the ears stay on them.
+    const repeated = now - this.earSound.at < 1200 && Math.abs(dir - this.earSound.dir) < 0.4;
+    // Keep the original start so a fast clicker does not keep restarting the far ear's delay.
+    this.earSound = { at: now, dir, gain: repeated ? Math.max(0.65, this.earSound.gain * 0.93) : 1 };
+    if (!repeated && !this.asleep) this.earPerkSpring.kick(0.9);
+    this.wakeAction(now);
+  }
+
+  private stepEarSwivel(now: number, dt: number): void {
+    const { at, dir, gain } = this.earSound;
+    const calm = (1 - 0.45 * this.sleepAmount) *
+      (1 - Math.min(1, this.crossAmount + this.groomAmount + this.scruffAmount + this.privacyClose));
+    for (const side of [-1, 1] as const) {
+      const spring = side < 0 ? this.earSwivelLeft : this.earSwivelRight;
+      const near = side * dir >= 0;
+      // The ear on that side snaps round first; its partner follows, and lets go first.
+      const age = now - at;
+      const holding = age < (near ? 1050 : 800);
+      const waiting = !near && age < 70 && Math.abs(spring.x) < 0.1;
+      const target = holding && !waiting ? dir * gain * calm : 0;
+      spring.hz = holding ? 6.5 : 1.7;
+      spring.damping = holding ? 0.6 : 1;
+      spring.step(target, dt);
+    }
+  }
+
+  /** Lean of an ear while it listens: out on the near side, in on the far side. */
+  private earLean(side: -1 | 1): number {
+    const toward = side * (side < 0 ? this.earSwivelLeft : this.earSwivelRight).x;
+    return toward > 0 ? toward * 0.36 : toward * 0.24;
+  }
+
+  /** An ear turned aside shows its cup edge-on, so it looks narrower. */
+  private earNarrow(side: -1 | 1): number {
+    const toward = side * (side < 0 ? this.earSwivelLeft : this.earSwivelRight).x;
+    return 1 - Math.min(0.36, toward > 0 ? toward * 0.3 : -toward * 0.18);
+  }
+
   // A single ear turns toward a sound, double-flicks or leads its partner with a short delay.
   private updateEars(now: number, dt: number): void {
+    this.stepEarSwivel(now, dt);
+    const hearing = Math.min(1, Math.max(Math.abs(this.earSwivelLeft.x), Math.abs(this.earSwivelRight.x)));
     if (now >= this.earNext) {
       this.earStart = now;
       this.earLead = Math.random() < 0.5 ? -1 : 1;
@@ -8786,7 +9340,7 @@ export class KuroCatEngine {
         : 0.35 * pulse((u - (lead ? 0 : 0.21)) * 1.32);
       const follow = side * this.eyeLookX * 0.17 * (1 - this.sleepAmount);
       const blink = this.isBlinking ? (1 - Math.abs(this.blinkProgress - 1)) * 0.09 : 0;
-      return (flick * (1 - this.sleepAmount * 0.58) + follow + blink + this.prone * 0.13) *
+      return (flick * (1 - this.sleepAmount * 0.58) * (1 - hearing) + follow * (1 - hearing) + blink + this.prone * 0.13) *
         (1 - Math.min(1, this.crossAmount + this.groomAmount + this.scruffAmount + this.privacyClose));
     };
     const k = 1 - Math.exp(-23 * dt);
@@ -8938,8 +9492,8 @@ export class KuroCatEngine {
     const earActU = earAct && earAct.kind === 'ear' ? Math.max(0, Math.min(1, (nowEar - earAct.t0) / earAct.dur)) : 0;
     const lFlick = earAct && earAct.kind === 'ear' && earAct.side === -1 ? Math.sin(earActU * Math.PI * 3) * 0.24 * (1 - earActU) : 0;
     const rFlick = earAct && earAct.kind === 'ear' && earAct.side === 1 ? Math.sin(earActU * Math.PI * 3) * 0.24 * (1 - earActU) : 0;
-    const lTwitch = this.earLeft + Math.sin(this.earTwitchLeft * Math.PI) * 0.12 + lFlick + this.groomEarPressLeft * 0.44;
-    const rTwitch = this.earRight + Math.sin(this.earTwitchRight * Math.PI) * 0.12 + rFlick + this.groomEarPressRight * 0.44;
+    const lTwitch = this.earLean(-1) + this.earLeft + Math.sin(this.earTwitchLeft * Math.PI) * 0.12 + lFlick + this.groomEarPressLeft * 0.44;
+    const rTwitch = this.earLean(1) + this.earRight + Math.sin(this.earTwitchRight * Math.PI) * 0.12 + rFlick + this.groomEarPressRight * 0.44;
     const earPerk = this.earPerkSpring.x;
     const airplaneDrop = Math.max(0, -earPerk) * 11;
     const airplaneSpread = Math.max(0, -earPerk) * 6;
@@ -9067,6 +9621,7 @@ export class KuroCatEngine {
       ctx.save();
       ctx.translate(sideSign * (33 + airplaneSpread) + this.faceTurnX * 0.18, -28 + airplaneDrop);
       ctx.rotate(sideSign * (0.08 - earPerk + twitch));
+      ctx.scale(this.earNarrow(sideSign), 1);
       if (isRagdoll) {
         const ragEarGrad = ctx.createLinearGradient(sideSign * 4, -26, sideSign * -6, 16.5);
         ragEarGrad.addColorStop(0.0, '#968579');
@@ -9087,6 +9642,7 @@ export class KuroCatEngine {
         innerGrad.addColorStop(0.84, 'rgba(244, 192, 199, 0.45)');
         innerGrad.addColorStop(1.0, 'rgba(244, 192, 199, 0.0)');
         ctx.fillStyle = innerGrad;
+        ctx.translate(3.2 * (sideSign < 0 ? this.earSwivelLeft : this.earSwivelRight).x, 0);
         ctx.beginPath();
         ctx.moveTo(sideSign * 11, 10.5);
         ctx.bezierCurveTo(sideSign * 10.5, -2.5, sideSign * 7, -14, sideSign * 1.5, -13);
@@ -9139,6 +9695,7 @@ export class KuroCatEngine {
       ctx.globalAlpha *= this.curlWeight;
       ctx.translate(33 + airplaneSpread + this.faceTurnX * 0.18, -28 + airplaneDrop);
       ctx.rotate(0.08 - earPerk + rTwitch);
+      ctx.scale(this.earNarrow(1), 1);
       ctx.strokeStyle = 'rgba(200,204,210,0.47)';
       ctx.lineWidth = 1.25;
       ctx.lineCap = 'round';
@@ -12884,8 +13441,8 @@ export class KuroCatEngine {
     const earActU = earAct && earAct.kind === 'ear' ? Math.max(0, Math.min(1, (nowEar - earAct.t0) / earAct.dur)) : 0;
     const lFlick = earAct && earAct.kind === 'ear' && earAct.side === -1 ? Math.sin(earActU * Math.PI * 3) * 0.24 * (1 - earActU) : 0;
     const rFlick = earAct && earAct.kind === 'ear' && earAct.side === 1 ? Math.sin(earActU * Math.PI * 3) * 0.24 * (1 - earActU) : 0;
-    const lTwitch = this.earLeft + Math.sin(this.earTwitchLeft * Math.PI) * 0.12 + lFlick + this.groomEarPressLeft * 0.44;
-    const rTwitch = this.earRight + Math.sin(this.earTwitchRight * Math.PI) * 0.12 + rFlick + this.groomEarPressRight * 0.44;
+    const lTwitch = this.earLean(-1) + this.earLeft + Math.sin(this.earTwitchLeft * Math.PI) * 0.12 + lFlick + this.groomEarPressLeft * 0.44;
+    const rTwitch = this.earLean(1) + this.earRight + Math.sin(this.earTwitchRight * Math.PI) * 0.12 + rFlick + this.groomEarPressRight * 0.44;
     const earPerk = this.earPerkSpring.x;
     const airplaneDrop = Math.max(0, -earPerk) * 11;
     const airplaneSpread = Math.max(0, -earPerk) * 6;
@@ -12964,7 +13521,7 @@ export class KuroCatEngine {
           ctx.rotate(this.headTilt);
           ctx.translate(sideSign * (earMountX + airplaneSpread) + this.faceTurnX * 0.18, earMountY + airplaneDrop);
           ctx.rotate(sideSign * (baseEarRot + contour.earTilt - earPerk + twitch));
-          ctx.scale(earScale, earScale);
+          ctx.scale(earScale * this.earNarrow(sideSign), earScale);
           appendEarSubpath(sideSign, false);
           ctx.restore();
         }
@@ -12991,7 +13548,7 @@ export class KuroCatEngine {
       ctx.save();
       ctx.translate(sideSign * (earMountX + airplaneSpread) + this.faceTurnX * 0.18, earMountY + airplaneDrop);
       ctx.rotate(sideSign * (baseEarRot + contour.earTilt - earPerk + twitch));
-      ctx.scale(earScale, earScale);
+      ctx.scale(earScale * this.earNarrow(sideSign), earScale);
 
       const earPath = (strokeOnly = false) => {
         ctx.beginPath();
