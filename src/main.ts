@@ -6413,6 +6413,8 @@ let appliedRoamLeftLog = 0;
 let roamApronInFlight = false;
 let roamApronViewportCheck: (() => void) | null = null;
 let roamApronQueued: number | null = null;
+let roamApronWaiters: (() => void)[] = [];
+let roamPrepareTimer: number | null = null;
 let roamApronRequested = 0;
 let roamSurfaceEl: HTMLCanvasElement | null = null;
 let appliedBubbleRightLog = 0;
@@ -7119,7 +7121,39 @@ function requestRoamApron(cssPx: number): void {
       const queued = roamApronQueued;
       roamApronQueued = null;
       if (queued !== null && queued !== roamApronRequested) requestRoamApron(queued);
+      if (!roamApronInFlight) {
+        const waiters = roamApronWaiters;
+        roamApronWaiters = [];
+        for (const done of waiters) done();
+      }
     });
+}
+
+/**
+ * Moving the window's left edge shows for a frame, so take the walking apron before the cat is
+ * first painted. Resolves once the window has settled (or after a short grace period).
+ */
+function prepareRoamApron(): Promise<void> {
+  if (!engine || active3d || wants3DNow()) return Promise.resolve();
+  engine.resize();
+  engine.prepareRoam();
+  if (!roamApronInFlight) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(resolve, 800);
+    roamApronWaiters.push(() => {
+      window.clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/** A rescale took the apron back: get it again right away instead of at the next walk. */
+function scheduleRoamPrepare(): void {
+  if (roamPrepareTimer !== null) window.clearTimeout(roamPrepareTimer);
+  roamPrepareTimer = window.setTimeout(() => {
+    roamPrepareTimer = null;
+    if (!bubbleHeadroomInFlight) void prepareRoamApron();
+  }, 400);
 }
 
 /** Resolves once the page is as wide as the native window, or after a short grace period. */
@@ -8357,11 +8391,13 @@ function activateRenderEngine(): void {
         void startPianoDesktop(pendingKey);
       }
     } else {
-      void ensureEngine2D().then((loaded) => {
+      void ensureEngine2D().then(async (loaded) => {
         if (!loaded || wants3DNow()) return;
         canvas3d.classList.add('hidden');
         canvas.classList.remove('hidden');
         syncEngine2DState();
+        await prepareRoamApron();
+        if (engine !== loaded || wants3DNow()) return;
         if (!visitCoopHostEnginePaused) {
           loaded.start();
         }
@@ -11633,6 +11669,7 @@ async function bootstrap(): Promise<void> {
     syncCompanionGiftHitRectToBackend();
     syncAskBubbleHitRectToBackend();
     scheduleAgentBubbleLayout();
+    scheduleRoamPrepare();
   });
 
   await listen<BubbleHeadroomInsets | null>('kuro-bubble-headroom-sync', (ev) => {

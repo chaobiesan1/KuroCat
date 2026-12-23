@@ -2412,6 +2412,7 @@ export class KuroCatEngine {
   private roamSurfaceLive = false;
   /** 0 seated/lying front view, 1 walking profile. */
   private roamView = 0;
+  private roamSeatFrames = 0;
   private roamFacing: 1 | -1 = -1;
   private roamBlend = 0;
   private roamLayers?: CanvasRenderingContext2D[];
@@ -4494,6 +4495,13 @@ export class KuroCatEngine {
     if (!this.roamSupported()) this.roamRequestApron(false);
   }
 
+  /** Get the window room for a walk ahead of time, while nothing on screen can be seen to jump. */
+  public prepareRoam(): void {
+    if (this.roamPhase !== 'off' || !this.roamSupported() || this.isDragging || this.peekAmount > 0.05 ||
+        this.privacyMode || this.fishing2dHook) return;
+    this.roamRequestApron(true);
+  }
+
   /** The 2D cat is out of its seat. */
   public isRoaming(): boolean {
     return this.roamPhase !== 'off';
@@ -4807,8 +4815,12 @@ export class KuroCatEngine {
       host.surface.height = h;
     }
     if (!this.roamSurfaceLive) {
-      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
       this.roamSurfaceLive = true;
+      this.roamSeatFrames = 4;
+    }
+    // The cat has not moved yet: leave its seated picture up until the overlay is surely on screen.
+    if (this.roamSeatFrames > 0 && --this.roamSeatFrames === 0) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     }
     return { ctx: sctx, w, h, dx: (rect.left - surf.left) * pxPerCss, dy: (rect.top - surf.top) * pxPerCss };
   }
