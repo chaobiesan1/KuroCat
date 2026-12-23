@@ -1,9 +1,48 @@
 import './style.css';
+import douyinFollowQrUrl from './assets/douyin-follow-qr.png';
 import { copyTextToClipboard } from './clipboardText';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { CAT_PIANO_SKILL_ID } from './piano/catPianoSkillMeta';
+import {
+  isCanonicalOwnUid,
+  UID_NEW_PATTERN,
+  UID_PATTERN,
+  VISIT_EVENT_CMD,
+  VISIT_EVENT_STATE,
+  VISIT_UID_STORAGE_KEY,
+  getOrCreateVisitUid,
+  getRecentFriends,
+  getSavedFriends,
+  getSavedVisitDoorPolicy,
+  getSavedVisitGuestProp,
+  getSavedVisitNick,
+  normalizeUidInput,
+  normalizeVisitDoorPolicy,
+  removeSavedFriend,
+  resolveFriendDisplayName,
+  saveVisitDoorPolicy,
+  saveVisitNick,
+  saveVisitUid,
+  updateFriendRemark,
+  upsertSavedFriend,
+  type SavedFriendEntry,
+  type VisitDoorPolicy,
+  type VisitIncomingFriendRequest,
+  type VisitMatchVibe,
+  type VisitMenuCommand,
+  type VisitPublicSnapshot,
+} from './visit/visitTypes';
+import {
+  VISIT_CHAT_HISTORY_UPDATED_EVENT,
+  clearVisitChatHistory,
+  formatVisitChatTime,
+  listVisitChatHistory,
+  setVisitChatHistoryEnabled,
+  type VisitChatHistoryUpdatedEvent,
+  type VisitChatRecord,
+} from './visit/visitChatHistory';
 import {
   isSkillPinnedToDock,
   setSkillPinnedToDock,
@@ -12,10 +51,14 @@ import {
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, type CatSkinConfig } from './catSkins';
 import {
+  getCompatiblePlazaAccessoryCount,
+  getImportedNonPinnedSkinCount,
   getImportedSkinIds,
   getPinnedFirstSkinIds,
+  hasActivePlazaNeckAccessory,
   initInlineWardrobe,
   isInlineTextInputFocused,
+  isOpen2DOnlySkinId,
   isOpenCharacterSkinId,
   setInlineWardrobeState,
   syncInlineWardrobe,
@@ -23,11 +66,16 @@ import {
 import {
   checkInlineSkillUpdates,
   clearSkillWorkflowActive,
+  getEnabledPublicCoopSkills,
+  setCoopSkillLiveRooms,
+  hasLoadedInlineSkills,
   initInlineSkills,
   isSkillTextInputFocused,
   notifyInlineSkillsCafeState,
   notifyInlineSkillsPianoState,
+  notifyInlineSkillsVisitState,
   refreshInlineSkills,
+  getPreferredSkillWorkflowTab,
   shouldStayOnInteractTab,
 } from './menuInlineSkills';
 import type { WardrobeState } from './wardrobeTypes';
@@ -39,6 +87,11 @@ import {
   type CatNameTagMap,
 } from './catNameTag';
 import type { TreatFlavor } from './treatTypes';
+import {
+  createDefaultTeaserWandSnapshot,
+  type TeaserWandMenuCommand,
+  type TeaserWandSnapshot,
+} from './teaserWandTypes';
 import {
   ALL_FISHING_CATCH_IDS,
   DEFAULT_FISHING_SNAPSHOT,
@@ -105,11 +158,13 @@ interface AppSettings {
   laoWuHandover?: boolean;
   mcpEnabled: boolean;
   mcpPort: number;
+  askBubbleEnabled: boolean;
   keyboardLayout: KeyboardLayoutId;
   trackpadEnabled?: boolean;
   whiteKeyboard?: boolean;
   keyboardOrientation: KeyboardOrientation;
   privacyPasswordGuard: boolean;
+  hideFromCapture?: boolean;
   tailKeyMode: TailKeyMode;
   tailKeyIds: string[];
   obsEnabled: boolean;
@@ -162,6 +217,7 @@ interface AdminStatus {
   elevated: boolean;
   macInputDiag?: boolean;
   linuxWaylandInputHint?: boolean;
+  captureExclusionSupported?: boolean;
 }
 
 interface PetRuntimeStatus {
@@ -182,10 +238,18 @@ interface DisplaySelectorState {
   displays: DisplayOption[];
 }
 
-type MenuTabId = 'appearance' | 'interact' | 'system';
-type SystemAccordionSectionId = 'sysInput' | 'sysAudio' | 'sysPrivacy' | 'sysStream' | 'sysMcp';
+type MenuTabId = 'appearance' | 'interact' | 'visit' | 'system';
+type SystemAccordionSectionId =
+  | 'sysAudio'
+  | 'sysInput'
+  | 'sysVisual'
+  | 'sysPrivacy'
+  | 'sysStream'
+  | 'sysMcp'
+  | 'sysMaint';
 type InteractSectionId =
   | 'style'
+  | 'display'
   | 'fishing'
   | 'treat'
   | 'piano'
@@ -193,28 +257,33 @@ type InteractSectionId =
   | SystemAccordionSectionId;
 
 const SYSTEM_ACCORDION_SECTIONS: readonly SystemAccordionSectionId[] = [
-  'sysInput',
   'sysAudio',
+  'sysInput',
+  'sysVisual',
   'sysPrivacy',
   'sysStream',
   'sysMcp',
+  'sysMaint',
 ];
 
 const BREED_COLLAPSED_STORAGE_KEY = 'kurocat_breed_collapsed';
-const BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY = 'kurocat_builtin_breeds_collapsed';
-const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v5';
+const LEGACY_BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY = 'kurocat_builtin_breeds_collapsed';
+const INTERACT_COLLAPSED_STORAGE_KEY = 'kurocat_interact_collapsed_v6';
 
 const DEFAULT_INTERACT_COLLAPSED: Record<InteractSectionId, boolean> = {
-  style: false,
+  style: true,
+  display: true,
   fishing: true,
   treat: true,
   piano: true,
   companionMode: true,
-  sysInput: true,
   sysAudio: true,
+  sysInput: true,
+  sysVisual: true,
   sysPrivacy: true,
   sysStream: true,
   sysMcp: true,
+  sysMaint: true,
 };
 
 function loadBreedCollapsed(): boolean {
@@ -233,17 +302,9 @@ function saveBreedCollapsed(collapsed: boolean): void {
   }
 }
 
-function loadBuiltinBreedsCollapsed(): boolean {
+function purgeLegacyBuiltinBreedsCollapsed(): void {
   try {
-    return window.localStorage.getItem(BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function saveBuiltinBreedsCollapsed(collapsed: boolean): void {
-  try {
-    window.localStorage.setItem(BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+    window.localStorage.removeItem(LEGACY_BUILTIN_BREEDS_COLLAPSED_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
@@ -298,11 +359,13 @@ let settings: AppSettings = {
   laoWuHandover: true,
   mcpEnabled: true,
   mcpPort: 27420,
+  askBubbleEnabled: true,
   keyboardLayout: isMacPlatform() ? 'macbook' : '65',
   trackpadEnabled: false,
   whiteKeyboard: false,
   keyboardOrientation: 'cat',
   privacyPasswordGuard: true,
+  hideFromCapture: false,
   tailKeyMode: 'smart',
   tailKeyIds: [...DEFAULT_TAIL_KEY_IDS],
   obsEnabled: false,
@@ -350,11 +413,19 @@ let currentAppVersion = '5.2.0';
 let cachedUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
 const LAST_MENU_TAB_STORAGE_KEY = 'kurocat_menu_last_tab';
+const LAST_BREED_SUBTAB_STORAGE_KEY = 'kurocat_menu_last_breed_subtab';
+const LAST_ACC_SUBTAB_STORAGE_KEY = 'kurocat_menu_last_acc_subtab';
+const LAST_VISIT_SUBTAB_STORAGE_KEY = 'kurocat_menu_last_visit_subtab';
+const LAST_MENU_SCROLL_STORAGE_KEY = 'kurocat_menu_last_scroll_v1';
+
+type BreedSubtabId = 'builtin' | 'adopted';
+type AccSubtabId = 'base' | 'plaza';
+type VisitMenuSubTab = 'friends' | 'match';
 
 function loadLastMenuTab(): MenuTabId {
   try {
     const raw = window.localStorage.getItem(LAST_MENU_TAB_STORAGE_KEY);
-    if (raw === 'appearance' || raw === 'interact' || raw === 'system') {
+    if (raw === 'appearance' || raw === 'interact' || raw === 'visit' || raw === 'system') {
       return raw;
     }
   } catch {
@@ -371,12 +442,135 @@ function saveLastMenuTab(tab: MenuTabId): void {
   }
 }
 
+function loadLastBreedSubtab(): BreedSubtabId | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_BREED_SUBTAB_STORAGE_KEY);
+    if (raw === 'builtin' || raw === 'adopted') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveLastBreedSubtab(sub: BreedSubtabId): void {
+  try {
+    window.localStorage.setItem(LAST_BREED_SUBTAB_STORAGE_KEY, sub);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadLastAccSubtab(): AccSubtabId | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_ACC_SUBTAB_STORAGE_KEY);
+    if (raw === 'base' || raw === 'plaza') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveLastAccSubtab(sub: AccSubtabId): void {
+  try {
+    window.localStorage.setItem(LAST_ACC_SUBTAB_STORAGE_KEY, sub);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadLastVisitSubtab(): VisitMenuSubTab | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_VISIT_SUBTAB_STORAGE_KEY);
+    if (raw === 'friends' || raw === 'match') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveLastVisitSubtab(sub: VisitMenuSubTab): void {
+  try {
+    window.localStorage.setItem(LAST_VISIT_SUBTAB_STORAGE_KEY, sub);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const LAST_VISIT_MATCH_VIBE_STORAGE_KEY = 'kurocat_visit_match_vibe_v1';
+
+function normalizeMenuMatchVibe(raw: unknown): VisitMatchVibe {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'chill' || s === 'study') {
+    return 'chill';
+  }
+  if (s === 'fishing' || s === 'cafe' || s === 'piano') {
+    return s;
+  }
+  if (s.startsWith('plugin:')) {
+    const pid = s.slice('plugin:'.length);
+    if (/^[a-z0-9][a-z0-9_-]{1,47}$/.test(pid)) {
+      return `plugin:${pid}`;
+    }
+  }
+  return 'any';
+}
+
+function loadLastVisitMatchVibe(): VisitMatchVibe {
+  try {
+    return normalizeMenuMatchVibe(window.localStorage.getItem(LAST_VISIT_MATCH_VIBE_STORAGE_KEY));
+  } catch {
+    return 'any';
+  }
+}
+
+function saveLastVisitMatchVibe(vibe: VisitMatchVibe): void {
+  try {
+    window.localStorage.setItem(LAST_VISIT_MATCH_VIBE_STORAGE_KEY, vibe);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadMenuTabScrollMap(): Partial<Record<MenuTabId, number>> {
+  const out: Partial<Record<MenuTabId, number>> = {};
+  try {
+    const raw = window.localStorage.getItem(LAST_MENU_SCROLL_STORAGE_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw) as Partial<Record<MenuTabId, unknown>>;
+    const tabs: MenuTabId[] = ['appearance', 'interact', 'visit', 'system'];
+    for (const tab of tabs) {
+      const val = parsed?.[tab];
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        out[tab] = Math.round(val);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return out;
+}
+
+function saveMenuTabScrollMap(map: Partial<Record<MenuTabId, number>>): void {
+  try {
+    window.localStorage.setItem(LAST_MENU_SCROLL_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 let activeTab: MenuTabId = loadLastMenuTab();
+const menuTabScrollMap: Partial<Record<MenuTabId, number>> = loadMenuTabScrollMap();
 let userTabClickEpoch = 0;
 let breedCollapsed = loadBreedCollapsed();
-let builtinBreedsCollapsed = loadBuiltinBreedsCollapsed();
+purgeLegacyBuiltinBreedsCollapsed();
 let interactCollapsed: Record<InteractSectionId, boolean> = loadInteractCollapsed();
-let shouldScrollActiveBreed = true;
+let shouldScrollActiveBreed = (menuTabScrollMap.appearance ?? 0) <= 0;
 let settingsPatchSeq = 0;
 let padUnavailable = false;
 let adminStatus: AdminStatus = { supported: false, elevated: false, macInputDiag: false };
@@ -391,19 +585,105 @@ let pauseHotkeyStatus: 'active' | 'conflict' | 'disabled' = 'active';
 let recordingPauseHotkey = false;
 let hudHotkeyStatus: 'active' | 'conflict' | 'disabled' = 'active';
 let recordingHudHotkey = false;
+let hudHotkeyDrawerOpen = false;
+const savedBreedSubtab = loadLastBreedSubtab();
+let activeBreedSubtab: BreedSubtabId = savedBreedSubtab ?? 'builtin';
+let breedSubtabUserPicked = savedBreedSubtab !== null;
+const savedAccSubtab = loadLastAccSubtab();
+let activeAccSubtab: AccSubtabId = savedAccSubtab ?? 'base';
+let accSubtabUserPicked = savedAccSubtab !== null;
 let nameTagComposing = false;
 let nameTagDebounceTimer: number | null = null;
 let lastSyncedTagBreed = '';
 
 const menuEl = document.getElementById('context-menu') as HTMLDivElement;
 const tabBodyEl = document.getElementById('menu-tab-body') as HTMLDivElement | null;
+
+let scrollSaveTimer: number | null = null;
+let scrollRestoreSeq = 0;
+let isRestoringScroll = false;
+let userScrollSeq = 0;
+let scrollHydratedForTab: MenuTabId | null = null;
+
+function saveCurrentTabScroll(tab: MenuTabId = activeTab): void {
+  if (!tabBodyEl) return;
+  if (isRestoringScroll) return;
+  if (tabBodyEl.clientHeight <= 0) return;
+  if (scrollHydratedForTab !== tab) return;
+  const top = Math.max(0, Math.round(tabBodyEl.scrollTop));
+  if (menuTabScrollMap[tab] === top) return;
+  menuTabScrollMap[tab] = top;
+  saveMenuTabScrollMap(menuTabScrollMap);
+}
+
+function flushCurrentTabScroll(tab: MenuTabId = activeTab): void {
+  if (scrollSaveTimer !== null) {
+    window.clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = null;
+  }
+  saveCurrentTabScroll(tab);
+}
+
+function restoreCurrentTabScroll(): void {
+  if (!tabBodyEl) return;
+  const targetTab = activeTab;
+  const raw = menuTabScrollMap[targetTab];
+  const savedTop = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  const seq = ++scrollRestoreSeq;
+  isRestoringScroll = true;
+  const applyScroll = () => {
+    if (!tabBodyEl || activeTab !== targetTab || scrollRestoreSeq !== seq) return;
+    tabBodyEl.scrollTop = savedTop;
+    if (tabBodyEl.clientHeight > 0) {
+      scrollHydratedForTab = targetTab;
+    }
+  };
+  applyScroll();
+  requestAnimationFrame(() => {
+    applyScroll();
+    requestAnimationFrame(() => {
+      applyScroll();
+      requestAnimationFrame(() => {
+        if (scrollRestoreSeq === seq) {
+          isRestoringScroll = false;
+        }
+      });
+    });
+  });
+}
+
+if (tabBodyEl) {
+  const cancelPendingRestore = () => {
+    if (isRestoringScroll) {
+      scrollRestoreSeq += 1;
+      isRestoringScroll = false;
+    }
+    userScrollSeq += 1;
+  };
+  tabBodyEl.addEventListener('wheel', cancelPendingRestore, { passive: true });
+  tabBodyEl.addEventListener('touchstart', cancelPendingRestore, { passive: true });
+  tabBodyEl.addEventListener(
+    'scroll',
+    () => {
+      if (isRestoringScroll || !tabBodyEl || tabBodyEl.clientHeight <= 0) return;
+      scrollHydratedForTab = activeTab;
+      userScrollSeq += 1;
+      if (scrollSaveTimer !== null) {
+        window.clearTimeout(scrollSaveTimer);
+      }
+      scrollSaveTimer = window.setTimeout(() => {
+        scrollSaveTimer = null;
+        saveCurrentTabScroll();
+      }, 80);
+    },
+    { passive: true },
+  );
+}
 const breedCardEl = document.getElementById('breed-card') as HTMLElement | null;
 const btnBreedCollapseEl = document.getElementById('btn-breed-collapse') as HTMLButtonElement | null;
 const breedActivePreviewEl = document.getElementById('breed-active-preview') as HTMLSpanElement | null;
 const builtinBreedsWrapEl = document.getElementById('builtin-breeds-wrap') as HTMLDivElement | null;
-const btnBuiltinBreedsCollapseEl = document.getElementById('btn-builtin-breeds-collapse') as HTMLButtonElement | null;
 const builtinBreedsCountEl = document.getElementById('builtin-breeds-count') as HTMLSpanElement | null;
-const builtinBreedsSummaryEl = document.getElementById('builtin-breeds-summary') as HTMLSpanElement | null;
 const breedPillsEl = document.getElementById('breed-pills') as HTMLDivElement;
 const breedCountEl = document.getElementById('breed-count') as HTMLSpanElement | null;
 const scaleSliderEl = document.getElementById('scale-slider') as HTMLInputElement;
@@ -414,6 +694,276 @@ const volumeSliderEl = document.getElementById('volume-slider') as HTMLInputElem
 const volumeValueEl = document.getElementById('volume-value') as HTMLButtonElement | null;
 const btnVolumeMuteEl = document.getElementById('btn-volume-mute') as HTMLButtonElement | null;
 const btnHeaderMuteEl = document.getElementById('btn-header-mute') as HTMLButtonElement | null;
+const volumePopoverEl = document.getElementById('volume-popover') as HTMLDivElement | null;
+const btnHeaderVolumeMuteEl = document.getElementById('btn-header-volume-mute') as HTMLButtonElement | null;
+const headerVolumeSliderEl = document.getElementById('header-volume-slider') as HTMLInputElement | null;
+const headerVolumeValueEl = document.getElementById('header-volume-value') as HTMLButtonElement | null;
+let volumePopoverOpen = false;
+let volumePopoverPinned = false;
+let volumeHoverOpenTimer: number | null = null;
+let volumeHoverCloseTimer: number | null = null;
+const btnHeaderFollowEl = document.getElementById('btn-header-follow') as HTMLButtonElement | null;
+const followPopoverEl = document.getElementById('follow-popover') as HTMLDivElement | null;
+const followPopoverTitleEl = document.getElementById('follow-popover-title') as HTMLDivElement | null;
+const followPopoverSubEl = document.getElementById('follow-popover-sub') as HTMLDivElement | null;
+const followPopoverZhEl = document.getElementById('follow-popover-zh') as HTMLDivElement | null;
+const followPopoverEnEl = document.getElementById('follow-popover-en') as HTMLDivElement | null;
+const followPopoverQrImgEl = document.getElementById('follow-popover-qr-img') as HTMLImageElement | null;
+const btnFollowCopyDyEl = document.getElementById('btn-follow-copy-dy') as HTMLButtonElement | null;
+const followPopoverFootLEl = document.getElementById('follow-popover-foot-l') as HTMLSpanElement | null;
+const followPopoverFootREl = document.getElementById('follow-popover-foot-r') as HTMLSpanElement | null;
+const btnFollowOpenGhEl = document.getElementById('btn-follow-open-gh') as HTMLButtonElement | null;
+const btnFollowOpenDiscEl = document.getElementById('btn-follow-open-disc') as HTMLButtonElement | null;
+
+const FOLLOW_DOUYIN_ID = '846359441';
+let followPopoverOpen = false;
+let followPopoverPinned = false;
+let followHoverOpenTimer: number | null = null;
+let followHoverCloseTimer: number | null = null;
+let followCopyResetTimer: number | null = null;
+
+interface FollowPopoverCopy {
+  isZh: boolean;
+  btnTitle: string;
+  title: string;
+  sub: string;
+  copyBtn: string;
+  copiedBtn: string;
+  footL: string;
+  footR: string;
+  ghBtn: string;
+  discBtn: string;
+}
+
+function getFollowPopoverCopy(): FollowPopoverCopy {
+  const loc = getActiveLocale();
+  if (loc === 'zh-CN') {
+    return {
+      isZh: true,
+      btnTitle: '关注作者 / 反馈建议',
+      title: '关注作者 · @谦一.KuroCat',
+      sub: '开源项目，点个关注就是最大鼓励',
+      copyBtn: `📋 复制抖音号 ${FOLLOW_DOUYIN_ID}`,
+      copiedBtn: `✓ 已复制抖音号 ${FOLLOW_DOUYIN_ID}`,
+      footL: '抖音扫码关注',
+      footR: '催更 / 反馈都在这',
+      ghBtn: '',
+      discBtn: '',
+    };
+  }
+  if (loc === 'zh-TW') {
+    return {
+      isZh: true,
+      btnTitle: '追蹤作者 / 回饋建議',
+      title: '追蹤作者 · @謙一.KuroCat',
+      sub: '開源專案，點個追蹤就是最大鼓勵',
+      copyBtn: `📋 複製抖音號 ${FOLLOW_DOUYIN_ID}`,
+      copiedBtn: `✓ 已複製抖音號 ${FOLLOW_DOUYIN_ID}`,
+      footL: '抖音掃碼追蹤',
+      footR: '催更 / 回饋都在這',
+      ghBtn: '',
+      discBtn: '',
+    };
+  }
+  const byOverseas: Record<string, Omit<FollowPopoverCopy, 'isZh' | 'copyBtn' | 'copiedBtn' | 'footL' | 'footR'>> = {
+    'ja-JP': {
+      btnTitle: '作者をフォロー / フィードバック',
+      title: 'KuroCat を応援・フィードバック',
+      sub: 'オープンソース開発 · Star が励みになります',
+      ghBtn: '⭐ GitHub で Star する ↗',
+      discBtn: '💬 フィードバック・要望 ↗',
+    },
+    'ko-KR': {
+      btnTitle: '개발자 팔로우 / 피드백',
+      title: 'KuroCat 응원 & 피드백',
+      sub: '오픈소스 프로젝트 · Star가 큰 힘이 됩니다',
+      ghBtn: '⭐ GitHub Star 남기기 ↗',
+      discBtn: '💬 피드백 & 토론 ↗',
+    },
+    'es-ES': {
+      btnTitle: 'Seguir y comentarios',
+      title: 'Apoyar a KuroCat',
+      sub: 'Proyecto open-source · tu Star nos motiva',
+      ghBtn: '⭐ Dar Star en GitHub ↗',
+      discBtn: '💬 Comentarios y comunidad ↗',
+    },
+    'pt-BR': {
+      btnTitle: 'Seguir e feedback',
+      title: 'Apoiar o KuroCat',
+      sub: 'Projeto open-source · sua Star incentiva muito',
+      ghBtn: '⭐ Dar Star no GitHub ↗',
+      discBtn: '💬 Feedback e discussões ↗',
+    },
+    'ru-RU': {
+      btnTitle: 'Поддержать / Обратная связь',
+      title: 'Поддержать KuroCat',
+      sub: 'Open-source проект · ваша звезда вдохновляет',
+      ghBtn: '⭐ Поставить Star на GitHub ↗',
+      discBtn: '💬 Отзывы и предложения ↗',
+    },
+    'de-DE': {
+      btnTitle: 'Folgen & Feedback',
+      title: 'KuroCat unterstützen',
+      sub: 'Open-Source-Projekt · dein Star motiviert',
+      ghBtn: '⭐ Star auf GitHub geben ↗',
+      discBtn: '💬 Feedback & Diskussionen ↗',
+    },
+    'ar-EG': {
+      btnTitle: 'متابعة واقتراحات',
+      title: 'دعم KuroCat',
+      sub: 'مشروع مفتوح المصدر · نجمتك تشجعنا',
+      ghBtn: '⭐ نجمة على GitHub ↗',
+      discBtn: '💬 الملاحظات والمناقشات ↗',
+    },
+  };
+  const picked = byOverseas[loc] ?? {
+    btnTitle: 'Follow & Feedback',
+    title: 'Follow & Feedback',
+    sub: 'Open-source project · your star means a lot',
+    ghBtn: '⭐ Star on GitHub ↗',
+    discBtn: '💬 Feedback & Discussions ↗',
+  };
+  return {
+    isZh: false,
+    ...picked,
+    copyBtn: '',
+    copiedBtn: '',
+    footL: '',
+    footR: '',
+  };
+}
+
+function clearFollowHoverTimers(): void {
+  if (followHoverOpenTimer !== null) {
+    window.clearTimeout(followHoverOpenTimer);
+    followHoverOpenTimer = null;
+  }
+  if (followHoverCloseTimer !== null) {
+    window.clearTimeout(followHoverCloseTimer);
+    followHoverCloseTimer = null;
+  }
+}
+
+function positionHeaderPopoverCaret(triggerEl: HTMLElement | null, popoverEl: HTMLElement | null): void {
+  if (!triggerEl || !popoverEl) return;
+  const popWidth = popoverEl.offsetWidth;
+  if (popWidth <= 0) return;
+  const btnRect = triggerEl.getBoundingClientRect();
+  if (btnRect.width <= 0) return;
+  const parentEl = (popoverEl.offsetParent as HTMLElement | null) || document.documentElement;
+  const parentRect = parentEl.getBoundingClientRect();
+  const popLeft = parentRect.left + popoverEl.offsetLeft;
+  const centerX = btnRect.left + btnRect.width / 2 - popLeft - 4.5;
+  const clamped = Math.max(14, Math.min(popWidth - 23, centerX));
+  popoverEl.style.setProperty('--caret-left', `${clamped.toFixed(1)}px`);
+}
+
+function positionFollowPopoverCaret(): void {
+  positionHeaderPopoverCaret(btnHeaderFollowEl, followPopoverEl);
+}
+
+function syncFollowPopoverUI(): void {
+  const copy = getFollowPopoverCopy();
+  if (btnHeaderFollowEl) {
+    btnHeaderFollowEl.title = copy.btnTitle;
+    btnHeaderFollowEl.setAttribute('aria-label', copy.btnTitle);
+  }
+  if (followPopoverEl) {
+    followPopoverEl.setAttribute('aria-label', copy.title);
+  }
+  if (followPopoverTitleEl) followPopoverTitleEl.textContent = copy.title;
+  if (followPopoverSubEl) followPopoverSubEl.textContent = copy.sub;
+  if (followPopoverZhEl) followPopoverZhEl.classList.toggle('hidden', !copy.isZh);
+  if (followPopoverEnEl) followPopoverEnEl.classList.toggle('hidden', copy.isZh);
+  if (copy.isZh) {
+    if (followPopoverQrImgEl && followPopoverQrImgEl.getAttribute('src') !== douyinFollowQrUrl) {
+      followPopoverQrImgEl.src = douyinFollowQrUrl;
+    }
+    if (btnFollowCopyDyEl && !btnFollowCopyDyEl.classList.contains('is-copied')) {
+      btnFollowCopyDyEl.textContent = copy.copyBtn;
+    }
+    if (followPopoverFootLEl) followPopoverFootLEl.textContent = copy.footL;
+    if (followPopoverFootREl) followPopoverFootREl.textContent = copy.footR;
+  } else {
+    if (btnFollowOpenGhEl) btnFollowOpenGhEl.textContent = copy.ghBtn;
+    if (btnFollowOpenDiscEl) btnFollowOpenDiscEl.textContent = copy.discBtn;
+  }
+}
+
+function clearVolumeHoverTimers(): void {
+  if (volumeHoverOpenTimer !== null) {
+    window.clearTimeout(volumeHoverOpenTimer);
+    volumeHoverOpenTimer = null;
+  }
+  if (volumeHoverCloseTimer !== null) {
+    window.clearTimeout(volumeHoverCloseTimer);
+    volumeHoverCloseTimer = null;
+  }
+}
+
+function positionVolumePopoverCaret(): void {
+  positionHeaderPopoverCaret(btnHeaderMuteEl, volumePopoverEl);
+}
+
+function setVolumePopoverState(open: boolean, pinned?: boolean): void {
+  if (open && (followPopoverOpen || followPopoverPinned)) {
+    closeFollowPopover();
+  }
+  volumePopoverOpen = open;
+  if (typeof pinned === 'boolean') {
+    volumePopoverPinned = pinned;
+  } else if (!open) {
+    volumePopoverPinned = false;
+  }
+  if (volumePopoverEl) {
+    volumePopoverEl.classList.toggle('is-hidden', !volumePopoverOpen);
+    volumePopoverEl.setAttribute('aria-hidden', String(!volumePopoverOpen));
+  }
+  if (btnHeaderMuteEl) {
+    btnHeaderMuteEl.classList.toggle('is-volume-open', volumePopoverOpen || volumePopoverPinned);
+    btnHeaderMuteEl.setAttribute('aria-expanded', String(volumePopoverOpen));
+  }
+  if (volumePopoverOpen) {
+    positionVolumePopoverCaret();
+  }
+}
+
+function closeVolumePopover(): void {
+  clearVolumeHoverTimers();
+  if (volumePopoverOpen || volumePopoverPinned) {
+    setVolumePopoverState(false, false);
+  }
+}
+
+function setFollowPopoverState(open: boolean, pinned?: boolean): void {
+  if (open && (volumePopoverOpen || volumePopoverPinned)) {
+    closeVolumePopover();
+  }
+  followPopoverOpen = open;
+  if (typeof pinned === 'boolean') {
+    followPopoverPinned = pinned;
+  } else if (!open) {
+    followPopoverPinned = false;
+  }
+  if (followPopoverEl) {
+    followPopoverEl.classList.toggle('is-hidden', !followPopoverOpen);
+    followPopoverEl.setAttribute('aria-hidden', String(!followPopoverOpen));
+  }
+  if (btnHeaderFollowEl) {
+    btnHeaderFollowEl.classList.toggle('is-follow-active', followPopoverOpen || followPopoverPinned);
+    btnHeaderFollowEl.setAttribute('aria-expanded', String(followPopoverOpen));
+  }
+  if (followPopoverOpen) {
+    positionFollowPopoverCaret();
+  }
+}
+
+function closeFollowPopover(): void {
+  clearFollowHoverTimers();
+  if (followPopoverOpen || followPopoverPinned) {
+    setFollowPopoverState(false, false);
+  }
+}
 const tailModeBadgeEl = document.getElementById('tail-mode-badge') as HTMLSpanElement;
 const tailKeysCountEl = document.getElementById('tail-keys-count') as HTMLSpanElement;
 const treatFedBadgeEl = document.getElementById('treat-fed-badge') as HTMLSpanElement | null;
@@ -453,6 +1003,8 @@ const pauseHotkeyHintEl = document.getElementById('pause-hotkey-hint') as HTMLDi
 const btnHudHotkeyEl = document.getElementById('btn-hud-hotkey') as HTMLButtonElement | null;
 const btnHudHotkeyClearEl = document.getElementById('btn-hud-hotkey-clear') as HTMLButtonElement | null;
 const hudHotkeyHintEl = document.getElementById('hud-hotkey-hint') as HTMLDivElement | null;
+const hudHotkeyWrapEl = document.getElementById('hud-hotkey-wrap') as HTMLDivElement | null;
+const btnHudHotkeyToggleEl = document.getElementById('btn-hud-hotkey-toggle') as HTMLButtonElement | null;
 const nameTagSwitch = document.querySelector<HTMLInputElement>('#nametag-enabled');
 const nameTagRowEl = document.getElementById('nametag-row') as HTMLDivElement | null;
 const nameTagInputEl = document.getElementById('nametag-input') as HTMLInputElement | null;
@@ -467,6 +1019,9 @@ const swWearCrownEl = document.getElementById('sw-wear-crown') as HTMLButtonElem
 const diamondCrownRowEl = document.getElementById('diamond-crown-row') as HTMLDivElement | null;
 const diamondCrownRowLabelEl = document.getElementById('diamond-crown-row-label') as HTMLSpanElement | null;
 const swWearDiamondCrownEl = document.getElementById('sw-wear-diamond-crown') as HTMLButtonElement | null;
+const twinCrownRowEl = document.getElementById('twin-crown-row') as HTMLDivElement | null;
+const twinCrownRowLabelEl = document.getElementById('twin-crown-row-label') as HTMLSpanElement | null;
+const swWearTwinCrownEl = document.getElementById('sw-wear-twin-crown') as HTMLButtonElement | null;
 const santaHatRowEl = document.getElementById('santa-hat-row') as HTMLDivElement | null;
 const santaHatRowLabelEl = document.getElementById('santa-hat-row-label') as HTMLSpanElement | null;
 const swWearSantaHatEl = document.getElementById('sw-wear-santa-hat') as HTMLButtonElement | null;
@@ -498,6 +1053,61 @@ if (knittingChannel) {
     }
   };
 }
+let visitDrawerInitialized = false;
+let visitDrawerReportedOpen = false;
+let matchStatsPollTimer: number | null = null;
+let lastMatchStatsReqAt = 0;
+
+function shouldPollMatchStats(): boolean {
+  if (!visitDrawerInitialized || !visitDrawerReportedOpen) return false;
+  if (document.hidden || activeTab !== 'visit') return false;
+  const hasGuest = Boolean(
+    lastMenuVisitSnap &&
+      (lastMenuVisitSnap.phase === 'visiting' || lastMenuVisitSnap.phase === 'peeking'),
+  );
+  return !hasGuest && visitSubTab === 'match';
+}
+
+function stopMatchStatsPolling(): void {
+  if (matchStatsPollTimer !== null) {
+    window.clearInterval(matchStatsPollTimer);
+    matchStatsPollTimer = null;
+  }
+}
+
+function syncMatchStatsPolling(forceImmediate = false): void {
+  if (!shouldPollMatchStats()) {
+    stopMatchStatsPolling();
+    return;
+  }
+  const now = Date.now();
+  if (matchStatsPollTimer === null || (forceImmediate && now - lastMatchStatsReqAt >= 1500)) {
+    lastMatchStatsReqAt = now;
+    void sendVisitMenuCmd({ action: 'request-match-stats' });
+  }
+  if (matchStatsPollTimer === null) {
+    matchStatsPollTimer = window.setInterval(() => {
+      if (!shouldPollMatchStats()) {
+        stopMatchStatsPolling();
+        return;
+      }
+      lastMatchStatsReqAt = Date.now();
+      void sendVisitMenuCmd({ action: 'request-match-stats' });
+    }, 5000);
+  }
+}
+
+function syncVisitDrawerOpenState(open: boolean): void {
+  if (!visitDrawerInitialized) return;
+  if (visitDrawerReportedOpen === open) {
+    syncMatchStatsPolling();
+    return;
+  }
+  visitDrawerReportedOpen = open;
+  void sendVisitMenuCmd({ action: open ? 'visit-drawer-open' : 'visit-drawer-close' });
+  syncMatchStatsPolling(open);
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (ev) => {
     if (ev.key === KNITTING_STORAGE_KEY) {
@@ -506,11 +1116,30 @@ if (typeof window !== 'undefined') {
   });
   window.addEventListener('focus', () => {
     refreshKnittingStateFromStorage();
+    if (!document.hidden && activeTab === 'visit') {
+      syncVisitDrawerOpenState(true);
+    }
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
+    if (document.hidden) {
+      volumeSliderDragging = false;
+      closeFollowPopover();
+      closeVolumePopover();
+      flushCurrentTabScroll();
+      syncVisitDrawerOpenState(false);
+    } else {
       refreshKnittingStateFromStorage();
+      if (activeTab === 'visit') {
+        syncVisitDrawerOpenState(true);
+      }
     }
+  });
+  window.addEventListener('beforeunload', () => {
+    flushCurrentTabScroll();
+  });
+  window.addEventListener('pagehide', () => {
+    flushCurrentTabScroll();
+    syncVisitDrawerOpenState(false);
   });
 }
 
@@ -561,7 +1190,10 @@ function syncSantaHatUI(): void {
       .getElementById('style-card')
       ?.classList.toggle(
         'hidden',
-        !fishingState.crownUnlocked && !fishingState.diamondCrownUnlocked && !unlocked,
+        !fishingState.crownUnlocked &&
+          !fishingState.diamondCrownUnlocked &&
+          !fishingState.twinCrownUnlocked &&
+          !unlocked,
       );
   }
 }
@@ -596,6 +1228,7 @@ const dexPillLobsterEl = document.getElementById('dex-pill-lobster') as HTMLSpan
 const fishDexStripEl = document.getElementById('menu-fish-dex-strip') as HTMLDivElement | null;
 const dexPillCrownEl = document.getElementById('dex-pill-crown') as HTMLSpanElement | null;
 const dexPillDiamondCrownEl = document.getElementById('dex-pill-diamond-crown') as HTMLSpanElement | null;
+const dexPillTwinCrownEl = document.getElementById('dex-pill-twin-crown') as HTMLSpanElement | null;
 const swAquariumEnabledEl = document.getElementById('sw-aquarium-enabled') as HTMLButtonElement | null;
 let aquariumEnabled = true;
 const treatCardTitleEl = document.getElementById('treat-card-title') as HTMLSpanElement | null;
@@ -606,10 +1239,20 @@ const treatMetaLobsterEl = document.getElementById('treat-meta-lobster') as HTML
 const btnFeedTreatEl = document.getElementById('btn-feed-treat') as HTMLButtonElement | null;
 const btnFeedTreatLabelEl = document.getElementById('btn-feed-treat-label') as HTMLSpanElement | null;
 const wardrobeCurrentCharEl = document.getElementById('wardrobe-current-char') as HTMLDivElement | null;
+const interactVisitLockToastEl = document.getElementById('interact-visit-lock-toast') as HTMLDivElement | null;
+let interactVisitLockToastTimer: number | null = null;
 const tileModeFishingEl = document.getElementById('tile-mode-fishing') as HTMLDivElement | null;
 const btnTileFishingEl = document.getElementById('btn-tile-fishing') as HTMLButtonElement | null;
 const tileFishingTitleEl = document.getElementById('tile-fishing-title') as HTMLSpanElement | null;
 const tileFishingSubEl = document.getElementById('tile-fishing-sub') as HTMLSpanElement | null;
+const tileModeTeaserWandEl = document.getElementById('tile-mode-teaser-wand') as HTMLDivElement | null;
+const btnTileTeaserWandEl = document.getElementById('btn-tile-teaser-wand') as HTMLButtonElement | null;
+const tileTeaserWandTitleEl = document.getElementById('tile-teaser-wand-title') as HTMLSpanElement | null;
+const tileTeaserWandSubEl = document.getElementById('tile-teaser-wand-sub') as HTMLSpanElement | null;
+let teaserWandState: TeaserWandSnapshot = {
+  ...createDefaultTeaserWandSnapshot(),
+  hideHud: true,
+};
 const tileModeTreatEl = document.getElementById('tile-mode-treat') as HTMLDivElement | null;
 const btnTileTreatEl = document.getElementById('btn-tile-treat') as HTMLButtonElement | null;
 const tileTreatSubEl = document.getElementById('tile-treat-sub') as HTMLSpanElement | null;
@@ -641,11 +1284,25 @@ let pianoActive = (() => {
 let pianoPieceTitle = '';
 const treatSummaryPillEl = document.getElementById('treat-summary-pill') as HTMLSpanElement | null;
 const styleSummaryPillEl = document.getElementById('style-summary-pill') as HTMLSpanElement | null;
+const displaySummaryPillEl = document.getElementById('display-summary-pill') as HTMLSpanElement | null;
 const sysSumInputEl = document.getElementById('sys-sum-input') as HTMLSpanElement | null;
 const sysSumAudioEl = document.getElementById('sys-sum-audio') as HTMLSpanElement | null;
+const sysSumVisualEl = document.getElementById('sys-sum-visual') as HTMLSpanElement | null;
 const sysSumPrivacyEl = document.getElementById('sys-sum-privacy') as HTMLSpanElement | null;
 const sysSumStreamEl = document.getElementById('sys-sum-stream') as HTMLSpanElement | null;
 const sysSumMcpEl = document.getElementById('sys-sum-mcp') as HTMLSpanElement | null;
+const sysSumMaintEl = document.getElementById('sys-sum-maint') as HTMLSpanElement | null;
+const breedSubtabsEl = document.getElementById('breed-subtabs') as HTMLDivElement | null;
+const importedSkinsWrapMenuEl = document.getElementById('inline-imported-skins-wrap') as HTMLDivElement | null;
+const breedHandoverDividerEl = document.querySelector<HTMLDivElement>(
+  '#breed-card-body .breed-handover-divider',
+);
+const breedHandoverRowEl = document.querySelector<HTMLDivElement>(
+  '#breed-card-body .breed-handover-row',
+);
+const accSubtabsEl = document.getElementById('acc-subtabs') as HTMLDivElement | null;
+const accPaneBaseEl = document.getElementById('acc-pane-base') as HTMLDivElement | null;
+const accPanePlazaEl = document.getElementById('inline-plaza-acc-section') as HTMLDivElement | null;
 
 const STANDALONE_HOTKEY_CODES = new Set([
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Pause', 'ScrollLock',
@@ -771,6 +1428,67 @@ function renderHudHotkeyUI(): void {
     hudHotkeyHintEl.classList.toggle('hidden', !showConflict);
     hudHotkeyHintEl.textContent = showConflict ? t('menu.pause_hotkey_conflict') : '';
   }
+  const showHotkeyDrawer =
+    settings.desktopHudMode === 'hidden' ||
+    hudHotkeyDrawerOpen ||
+    recordingHudHotkey ||
+    (Boolean(spec) && hudHotkeyStatus === 'conflict');
+  if (hudHotkeyWrapEl) {
+    hudHotkeyWrapEl.classList.toggle('hidden', !showHotkeyDrawer);
+  }
+  if (btnHudHotkeyToggleEl) {
+    btnHudHotkeyToggleEl.classList.toggle('is-open', showHotkeyDrawer);
+    btnHudHotkeyToggleEl.setAttribute('aria-expanded', showHotkeyDrawer ? 'true' : 'false');
+  }
+}
+
+function syncAppearanceSubtabs(): void {
+  const importedCount = getImportedNonPinnedSkinCount();
+  const hasImported = importedCount > 0;
+  if (hasImported && !breedSubtabUserPicked) {
+    const importedIds = getImportedSkinIds();
+    const pinnedIds = getPinnedFirstSkinIds();
+    const isWearingAdopted = importedIds.has(settings.catBreed) && !pinnedIds.has(settings.catBreed);
+    activeBreedSubtab = isWearingAdopted ? 'adopted' : 'builtin';
+  }
+  const effectiveBreedSubtab: BreedSubtabId = hasImported ? activeBreedSubtab : 'builtin';
+  const showingAdopted = hasImported && effectiveBreedSubtab === 'adopted';
+  breedSubtabsEl?.classList.toggle('hidden', !hasImported);
+  document.querySelectorAll<HTMLButtonElement>('[data-breedsub]').forEach((btn) => {
+    const isActive = btn.dataset.breedsub === effectiveBreedSubtab;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+  });
+  importedSkinsWrapMenuEl?.classList.toggle('hidden', !showingAdopted);
+  builtinBreedsWrapEl?.classList.toggle('hidden', showingAdopted);
+  breedHandoverDividerEl?.classList.toggle('hidden', showingAdopted);
+  breedHandoverRowEl?.classList.toggle('hidden', showingAdopted);
+
+  const plazaCount = getCompatiblePlazaAccessoryCount();
+  const isNaiwa = settings.catBreed === 'naiwa';
+  const naiwaHasBaseGear =
+    fishingState.crownUnlocked ||
+    fishingState.diamondCrownUnlocked ||
+    fishingState.twinCrownUnlocked ||
+    knittingState.santaHatUnlocked;
+  const showBasePane = !isNaiwa || naiwaHasBaseGear;
+  const hasPlaza = plazaCount > 0;
+  if (hasPlaza && showBasePane && !accSubtabUserPicked) {
+    activeAccSubtab = 'base';
+  }
+  const effectiveAccSubtab: AccSubtabId = !hasPlaza
+    ? 'base'
+    : !showBasePane
+      ? 'plaza'
+      : activeAccSubtab;
+  accSubtabsEl?.classList.toggle('hidden', !(hasPlaza && showBasePane));
+  document.querySelectorAll<HTMLButtonElement>('[data-accsub]').forEach((btn) => {
+    const isActive = btn.dataset.accsub === effectiveAccSubtab;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+  });
+  accPaneBaseEl?.classList.toggle('hidden', !showBasePane || (hasPlaza && effectiveAccSubtab !== 'base'));
+  accPanePlazaEl?.classList.toggle('hidden', !hasPlaza || (showBasePane && effectiveAccSubtab !== 'plaza'));
 }
 
 function formatBreedPillLabel(cat: CatSkinConfig): string {
@@ -791,12 +1509,25 @@ function formatHeaderCatName(cat: CatSkinConfig): string {
 }
 
 function switchTab(nextTab: MenuTabId, persist = true): void {
+  const prevTab = activeTab;
+  if (nextTab !== prevTab && tabBodyEl) {
+    flushCurrentTabScroll(prevTab);
+  }
   activeTab = nextTab;
   if (persist) {
     saveLastMenuTab(nextTab);
   }
+  const scrollSeqAtSwitch = userScrollSeq;
   if (nextTab === 'interact') {
-    void refreshInlineSkills();
+    void refreshInlineSkills().then(() => {
+      if (activeTab === 'interact' && userScrollSeq === scrollSeqAtSwitch) {
+        restoreCurrentTabScroll();
+      }
+    });
+  }
+  syncVisitDrawerOpenState(!document.hidden && nextTab === 'visit');
+  if (nextTab === 'visit' && visitDrawerInitialized && nextTab !== prevTab) {
+    void sendVisitMenuCmd({ action: 'request-state' });
   }
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     const isActive = btn.dataset.tab === activeTab;
@@ -806,9 +1537,7 @@ function switchTab(nextTab: MenuTabId, persist = true): void {
   document.querySelectorAll<HTMLElement>('[data-tab-panel]').forEach((panel) => {
     panel.classList.toggle('hidden', panel.dataset.tabPanel !== activeTab);
   });
-  if (tabBodyEl) {
-    tabBodyEl.scrollTop = 0;
-  }
+  restoreCurrentTabScroll();
 }
 
 function renderFooterUpdateState(customLabel?: string, ready = false): void {
@@ -852,7 +1581,29 @@ function renderFooterUpdateState(customLabel?: string, ready = false): void {
 }
 
 function closeMenu(): void {
+  closeFollowPopover();
+  closeVolumePopover();
+  flushCurrentTabScroll();
+  syncVisitDrawerOpenState(false);
   void invoke('close_context_menu');
+}
+
+function updateDisplaySummaryPill(scaleVal: number, opacityVal: number | undefined): void {
+  if (!displaySummaryPillEl) return;
+  const isNonCatNow = isNonCatBreedId(settings.catBreed);
+  const dimLabel = isNonCatNow
+    ? settings.catBreed === 'dafeiyu'
+      ? '2D'
+      : '3D'
+    : settings.renderMode === '2d'
+      ? t('menu.render_2d_short')
+      : t('menu.render_3d_short');
+  const scalePct = Math.round(Math.max(20, Math.min(200, scaleVal * 100)));
+  const opacityPct = Math.round(normalizeOpacity(opacityVal) * 100);
+  displaySummaryPillEl.textContent =
+    opacityPct < 100
+      ? `${dimLabel} · ${scalePct}% · ${opacityPct}%`
+      : `${dimLabel} · ${scalePct}%`;
 }
 
 function updateScaleSliderVisual(scaleVal: number): void {
@@ -865,6 +1616,7 @@ function updateScaleSliderVisual(scaleVal: number): void {
   if (scaleValueEl) {
     scaleValueEl.textContent = `${pctNum}%`;
   }
+  updateDisplaySummaryPill(scaleVal, settings.opacity);
 }
 
 function normalizeOpacity(opacityVal: number | undefined): number {
@@ -883,6 +1635,7 @@ function updateOpacitySliderVisual(opacityVal: number | undefined): void {
   if (opacityValueEl) {
     opacityValueEl.textContent = `${pctNum}%`;
   }
+  updateDisplaySummaryPill(settings.scale, opacityVal);
 }
 
 function normalizeVolume(volumeVal: number | undefined): number {
@@ -900,13 +1653,26 @@ function updateVolumeSliderVisual(volumeVal: number | undefined, mutedFlag: bool
     volumeSliderEl.style.setProperty('--pct', `${pctNum}%`);
     volumeSliderEl.classList.toggle('is-muted', effectivelyMuted);
   }
+  if (headerVolumeSliderEl) {
+    headerVolumeSliderEl.value = String(pctNum);
+    headerVolumeSliderEl.style.setProperty('--pct', `${pctNum}%`);
+    headerVolumeSliderEl.classList.toggle('is-muted', effectivelyMuted);
+  }
   if (volumeValueEl) {
     volumeValueEl.textContent = effectivelyMuted ? t('menu.muted_short') : `${pctNum}%`;
     volumeValueEl.classList.toggle('is-muted', effectivelyMuted);
   }
+  if (headerVolumeValueEl) {
+    headerVolumeValueEl.textContent = effectivelyMuted ? t('menu.muted_short') : `${pctNum}%`;
+    headerVolumeValueEl.classList.toggle('is-muted', effectivelyMuted);
+  }
   if (btnVolumeMuteEl) {
     btnVolumeMuteEl.classList.toggle('is-muted', effectivelyMuted);
     btnVolumeMuteEl.setAttribute('aria-pressed', effectivelyMuted ? 'true' : 'false');
+  }
+  if (btnHeaderVolumeMuteEl) {
+    btnHeaderVolumeMuteEl.classList.toggle('is-muted', effectivelyMuted);
+    btnHeaderVolumeMuteEl.setAttribute('aria-pressed', effectivelyMuted ? 'true' : 'false');
   }
   if (btnHeaderMuteEl) {
     btnHeaderMuteEl.classList.toggle('is-muted', effectivelyMuted);
@@ -938,10 +1704,8 @@ function renderBreedPills(): void {
     btnBreedCollapseEl.setAttribute('aria-expanded', breedCollapsed ? 'false' : 'true');
   }
   if (builtinBreedsWrapEl) {
-    builtinBreedsWrapEl.classList.toggle('is-collapsed', builtinBreedsCollapsed);
-  }
-  if (btnBuiltinBreedsCollapseEl) {
-    btnBuiltinBreedsCollapseEl.setAttribute('aria-expanded', builtinBreedsCollapsed ? 'false' : 'true');
+    // Nested built-in collapse was removed in v5.2.6; always keep built-in breeds visible when card is expanded.
+    builtinBreedsWrapEl.classList.remove('is-collapsed');
   }
   if (builtinBreedsCountEl) {
     builtinBreedsCountEl.textContent = String(visibleCats.length);
@@ -951,12 +1715,6 @@ function renderBreedPills(): void {
   if (breedActivePreviewEl) {
     breedActivePreviewEl.textContent = activeCat ? formatBreedPillLabel(activeCat) : '';
     breedActivePreviewEl.classList.toggle('hidden', !breedCollapsed || !activeCat);
-  }
-  if (builtinBreedsSummaryEl) {
-    const activeBuiltinCat = visibleCats.find((c) => c.id === settings.catBreed);
-    const showBuiltinSummary = builtinBreedsCollapsed && Boolean(activeBuiltinCat);
-    builtinBreedsSummaryEl.textContent = showBuiltinSummary ? formatBreedPillLabel(activeBuiltinCat!) : '';
-    builtinBreedsSummaryEl.classList.toggle('hidden', !showBuiltinSummary);
   }
 
   breedPillsEl.innerHTML = '';
@@ -1005,11 +1763,13 @@ function renderBreedPills(): void {
     breedPillsEl.appendChild(btn);
   }
 
-  if (!breedCollapsed && !builtinBreedsCollapsed && shouldScrollActiveBreed && activeBtn) {
+  if (!breedCollapsed && shouldScrollActiveBreed && activeBtn) {
     shouldScrollActiveBreed = false;
-    requestAnimationFrame(() => {
-      activeBtn?.scrollIntoView({ block: 'nearest' });
-    });
+    if (!builtinBreedsWrapEl?.classList.contains('hidden') && (menuTabScrollMap.appearance ?? 0) <= 0) {
+      requestAnimationFrame(() => {
+        activeBtn?.scrollIntoView({ block: 'nearest' });
+      });
+    }
   }
 }
 
@@ -1020,6 +1780,16 @@ function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined):
   const legacyIngSalmon = Math.max(0, Math.floor(Number(raw.ingredients?.salmon ?? 0) || 0));
   const legacyIngLobster = Math.max(0, Math.floor(Number(raw.ingredients?.lobster ?? 0) || 0));
   const ruleMode: FishingRuleMode = normalizeFishingRuleMode(raw.ruleMode, raw.typingCountEnabled);
+  const twinCrownUnlocked = Boolean(
+    raw.twinCrownUnlocked || Number(raw.dexCounts?.twin_bond_crown ?? 0) > 0,
+  );
+  const wearTwinCrown = Boolean(twinCrownUnlocked && raw.wearTwinCrown);
+  const diamondCrownUnlocked = Boolean(
+    raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0,
+  );
+  const wearDiamondCrown = Boolean(diamondCrownUnlocked && raw.wearDiamondCrown && !wearTwinCrown);
+  const crownUnlocked = Boolean(raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0);
+  const wearCrown = Boolean(crownUnlocked && raw.wearCrown && !wearDiamondCrown && !wearTwinCrown);
   fishingState = {
     ...base,
     ...raw,
@@ -1070,15 +1840,8 @@ function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined):
         Math.max(0, Math.floor(Number(raw.treatBag?.lobster ?? base.treatBag.lobster) || 0)) +
         legacyIngLobster,
     },
-    crownUnlocked: Boolean(raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0),
-    wearCrown: Boolean(
-      (raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0) &&
-        raw.wearCrown &&
-        !(
-          (raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0) &&
-          raw.wearDiamondCrown
-        ),
-    ),
+    crownUnlocked,
+    wearCrown,
     goldRodUnlocked: Boolean(
       raw.goldRodUnlocked || raw.crownUnlocked || Number(raw.dexCounts?.crown ?? 0) > 0,
     ),
@@ -1096,13 +1859,8 @@ function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined):
           ? raw.useGoldRod
           : true
         : false,
-    diamondCrownUnlocked: Boolean(
-      raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0,
-    ),
-    wearDiamondCrown: Boolean(
-      (raw.diamondCrownUnlocked || Number(raw.dexCounts?.diamond_crown ?? 0) > 0) &&
-        raw.wearDiamondCrown,
-    ),
+    diamondCrownUnlocked,
+    wearDiamondCrown,
     diamondRodUnlocked: Boolean(
       raw.diamondRodUnlocked ||
         raw.diamondCrownUnlocked ||
@@ -1117,6 +1875,8 @@ function applyFishingSnapshot(raw: Partial<FishingSnapshot> | null | undefined):
         ? raw.useDiamondRod
         : true
       : false,
+    twinCrownUnlocked,
+    wearTwinCrown,
     dexCounts: ALL_FISHING_CATCH_IDS.reduce(
       (acc, id) => {
         acc[id] = Math.max(0, Math.floor(Number(raw.dexCounts?.[id] ?? 0) || 0));
@@ -1175,14 +1935,30 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
     case 'toggle-crown':
       if (fishingState.crownUnlocked) {
         fishingState.wearCrown = typeof cmd.wear === 'boolean' ? cmd.wear : !fishingState.wearCrown;
-        if (fishingState.wearCrown) fishingState.wearDiamondCrown = false;
+        if (fishingState.wearCrown) {
+          fishingState.wearDiamondCrown = false;
+          fishingState.wearTwinCrown = false;
+        }
       }
       break;
     case 'toggle-diamond-crown':
       if (fishingState.diamondCrownUnlocked) {
         fishingState.wearDiamondCrown =
           typeof cmd.wear === 'boolean' ? cmd.wear : !fishingState.wearDiamondCrown;
-        if (fishingState.wearDiamondCrown) fishingState.wearCrown = false;
+        if (fishingState.wearDiamondCrown) {
+          fishingState.wearCrown = false;
+          fishingState.wearTwinCrown = false;
+        }
+      }
+      break;
+    case 'toggle-twin-crown':
+      if (fishingState.twinCrownUnlocked) {
+        fishingState.wearTwinCrown =
+          typeof cmd.wear === 'boolean' ? cmd.wear : !fishingState.wearTwinCrown;
+        if (fishingState.wearTwinCrown) {
+          fishingState.wearCrown = false;
+          fishingState.wearDiamondCrown = false;
+        }
       }
       break;
     case 'toggle-gold-rod':
@@ -1233,7 +2009,128 @@ function simulateFishingCommandPreview(cmd: FishingMenuCommand): void {
   }
 }
 
+function isVisitMultiplayerLocked(): boolean {
+  return Boolean(
+    lastMenuVisitSnap?.room &&
+      (lastMenuVisitSnap.phase === 'visiting' || lastMenuVisitSnap.phase === 'peeking'),
+  );
+}
+
+function getVisitSoloLockSubText(): string {
+  const loc = getActiveLocale();
+  if (loc === 'zh-TW') return '聯機中 · 請用「✨ 互動」雙人同玩';
+  if (loc.toLowerCase().startsWith('zh')) return '联机中 · 请用「✨ 互动」双人同玩';
+  return 'In Visit · Use Co-op';
+}
+
+function getVisitSoloLockCtaText(): string {
+  const loc = getActiveLocale();
+  if (loc === 'zh-TW') return '🔒 聯機中 · 請用「✨ 互動」雙人同玩';
+  if (loc.toLowerCase().startsWith('zh')) return '🔒 联机中 · 请用「✨ 互动」双人同玩';
+  return '🔒 In Visit · Use Co-op';
+}
+
+function getVisitSoloLockNoticeText(): string {
+  const loc = getActiveLocale();
+  if (loc === 'zh-TW') {
+    return '🐾 串門聯機中暫不可進入單人玩法，請點擊小貓下方「✨ 互動」發起雙人同玩~';
+  }
+  if (loc.toLowerCase().startsWith('zh')) {
+    return '🐾 串门联机中暂不可进入单人玩法，请点击小猫下方「✨ 互动」发起双人同玩~';
+  }
+  return '🐾 Solo games are paused during a visit. Tap "✨ Interact" under your cat for Co-op!';
+}
+
+function hideSoloGameVisitLockNotice(): void {
+  if (interactVisitLockToastTimer !== null) {
+    window.clearTimeout(interactVisitLockToastTimer);
+    interactVisitLockToastTimer = null;
+  }
+  if (interactVisitLockToastEl) {
+    interactVisitLockToastEl.classList.add('hidden');
+    interactVisitLockToastEl.classList.remove('is-pulse');
+    interactVisitLockToastEl.textContent = '';
+  }
+}
+
+function showSoloGameVisitLockNotice(): void {
+  if (!interactVisitLockToastEl) return;
+  if (interactVisitLockToastTimer !== null) {
+    window.clearTimeout(interactVisitLockToastTimer);
+    interactVisitLockToastTimer = null;
+  }
+  interactVisitLockToastEl.textContent = getVisitSoloLockNoticeText();
+  interactVisitLockToastEl.classList.remove('hidden', 'is-pulse');
+  void interactVisitLockToastEl.offsetWidth;
+  interactVisitLockToastEl.classList.add('is-pulse');
+  interactVisitLockToastTimer = window.setTimeout(() => {
+    interactVisitLockToastTimer = null;
+    interactVisitLockToastEl.classList.add('hidden');
+    interactVisitLockToastEl.classList.remove('is-pulse');
+  }, 4500);
+}
+
+async function sendTeaserWandCommand(cmd: TeaserWandMenuCommand): Promise<void> {
+  if (
+    (cmd.action === 'start' || (cmd.action === 'toggle' && !teaserWandState.active)) &&
+    isVisitMultiplayerLocked()
+  ) {
+    showSoloGameVisitLockNotice();
+    return;
+  }
+  if (!inTauriMode) {
+    if (cmd.action === 'start' || (cmd.action === 'toggle' && !teaserWandState.active)) {
+      fishingState.active = false;
+      teaserWandState = { ...createDefaultTeaserWandSnapshot(), active: true, hideHud: teaserWandState.hideHud };
+    } else if (cmd.action === 'set-hide-hud') {
+      teaserWandState = { ...teaserWandState, hideHud: Boolean(cmd.hideHud) };
+    } else {
+      teaserWandState = { ...teaserWandState, active: false };
+    }
+    syncFishingUI();
+    return;
+  }
+  await invoke('teaser_wand_command_from_menu', { cmd }).catch(() => {});
+}
+
+function syncTeaserWandUI(): void {
+  const active = Boolean(teaserWandState.active);
+  const visitLocked = isVisitMultiplayerLocked() && !active;
+  const lockNotice = visitLocked ? getVisitSoloLockNoticeText() : '';
+  if (tileModeTeaserWandEl) {
+    tileModeTeaserWandEl.classList.toggle('is-active', active);
+    tileModeTeaserWandEl.classList.toggle('is-visit-locked', visitLocked);
+  }
+  if (btnTileTeaserWandEl) {
+    btnTileTeaserWandEl.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btnTileTeaserWandEl.setAttribute('aria-disabled', visitLocked ? 'true' : 'false');
+    btnTileTeaserWandEl.title = lockNotice;
+  }
+  if (tileTeaserWandTitleEl) {
+    tileTeaserWandTitleEl.textContent = active ? '结束逗猫棒' : '玩逗猫棒';
+  }
+  if (tileTeaserWandSubEl) {
+    tileTeaserWandSubEl.textContent = active
+      ? `进行中 · 怒气 ${teaserWandState.anger}%`
+      : visitLocked
+        ? getVisitSoloLockSubText()
+        : '全屏逗猫 · 扑中消气';
+    tileTeaserWandSubEl.title = lockNotice;
+  }
+}
+
 async function sendFishingCommand(cmd: FishingMenuCommand): Promise<void> {
+  const isSoloStartCmd =
+    cmd.action === 'start' ||
+    cmd.action === 'feed-treat' ||
+    cmd.action === 'cafe-start' ||
+    (cmd.action === 'cafe-toggle' && !cafeActive) ||
+    cmd.action === 'piano-start' ||
+    (cmd.action === 'piano-toggle' && !pianoActive);
+  if (isSoloStartCmd && isVisitMultiplayerLocked()) {
+    showSoloGameVisitLockNotice();
+    return;
+  }
   if (!inTauriMode) {
     simulateFishingCommandPreview(cmd);
     syncUI();
@@ -1246,6 +2143,27 @@ async function sendFishingCommand(cmd: FishingMenuCommand): Promise<void> {
   }
 }
 
+function getTwinCrownLabel(): string {
+  const loc = getActiveLocale();
+  if (loc === 'zh-TW') return '羈絆貝殼皇冠';
+  if (loc.toLowerCase().startsWith('zh')) return '羁绊贝壳皇冠';
+  return 'Pearl Shell Crown';
+}
+
+function getTwinCrownDexPillText(): string {
+  const loc = getActiveLocale();
+  if (loc === 'zh-TW') return '🐚 貝殼皇冠';
+  if (loc.toLowerCase().startsWith('zh')) return '🐚 贝壳皇冠';
+  return '🐚 Pearl Crown';
+}
+
+function getTwinCrownDexPillTip(): string {
+  const loc = getActiveLocale();
+  if (loc === 'zh-TW') return '雙人出海專屬 · 可在小貓頭頂佩戴的珍珠貝殼皇冠';
+  if (loc.toLowerCase().startsWith('zh')) return '双人出海专属 · 可在小猫头顶佩戴的珍珠贝壳皇冠';
+  return 'Co-op fishing exclusive · Wearable pearl shell crown for your cat';
+}
+
 function syncCustomBilingualLabels(): void {
   const crownLabel = t('menu.crown_label');
   if (crownRowLabelEl) crownRowLabelEl.textContent = crownLabel;
@@ -1253,6 +2171,9 @@ function syncCustomBilingualLabels(): void {
   const diamondCrownLabel = t('menu.diamond_crown_label');
   if (diamondCrownRowLabelEl) diamondCrownRowLabelEl.textContent = diamondCrownLabel;
   if (swWearDiamondCrownEl) swWearDiamondCrownEl.setAttribute('aria-label', diamondCrownLabel);
+  const twinCrownLabel = getTwinCrownLabel();
+  if (twinCrownRowLabelEl) twinCrownRowLabelEl.textContent = twinCrownLabel;
+  if (swWearTwinCrownEl) swWearTwinCrownEl.setAttribute('aria-label', twinCrownLabel);
   const goldRodLabel = t('menu.gold_rod_label');
   const goldRodTip = t('menu.gold_rod_tip');
   if (goldRodFishingLabelEl) goldRodFishingLabelEl.textContent = goldRodLabel;
@@ -1285,30 +2206,53 @@ function syncCustomBilingualLabels(): void {
 
 function syncFishingUI(): void {
   const activeFlavor: FishingTreatFlavor = normalizeTreatFlavor(settings.treatFlavor);
+  const visitLocked = isVisitMultiplayerLocked();
+  const visitLockSub = visitLocked ? getVisitSoloLockSubText() : '';
+  const visitLockCta = visitLocked ? getVisitSoloLockCtaText() : '';
+  const visitLockNotice = visitLocked ? getVisitSoloLockNoticeText() : '';
+
+  if (interactVisitLockToastEl && !interactVisitLockToastEl.classList.contains('hidden')) {
+    if (!visitLocked) {
+      hideSoloGameVisitLockNotice();
+    } else {
+      interactVisitLockToastEl.textContent = visitLockNotice;
+    }
+  }
 
   if (tabFishingLiveDotEl) {
-    tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive && !pianoActive);
+    tabFishingLiveDotEl.classList.toggle(
+      'hidden',
+      !fishingState.active && !cafeActive && !pianoActive && !teaserWandState.active,
+    );
   }
+  syncTeaserWandUI();
 
   if (fishingCardEl) {
     fishingCardEl.classList.remove('hidden');
   }
 
-  // Secret Easter-egg Golden Crown & Diamond Crown: completely hidden until actually caught & unlocked!
+  // Secret Easter-egg Golden Crown, Diamond Crown & Pearl Shell Twin Bond Crown: completely hidden until actually caught & unlocked!
   const showCrownRow = Boolean(fishingState.crownUnlocked);
   const showDiamondCrownRow = Boolean(fishingState.diamondCrownUnlocked);
+  const showTwinCrownRow = Boolean(fishingState.twinCrownUnlocked);
   if (crownRowEl) {
     crownRowEl.classList.toggle('hidden', !showCrownRow);
   }
   if (diamondCrownRowEl) {
     diamondCrownRowEl.classList.toggle('hidden', !showDiamondCrownRow);
   }
+  if (twinCrownRowEl) {
+    twinCrownRowEl.classList.toggle('hidden', !showTwinCrownRow);
+  }
   if (settings.catBreed === 'naiwa') {
     document
       .getElementById('style-card')
       ?.classList.toggle(
         'hidden',
-        !showCrownRow && !showDiamondCrownRow && !knittingState.santaHatUnlocked,
+        !showCrownRow &&
+          !showDiamondCrownRow &&
+          !showTwinCrownRow &&
+          !knittingState.santaHatUnlocked,
       );
   }
   syncSantaHatUI();
@@ -1323,6 +2267,12 @@ function syncFishingUI(): void {
     setToggleSwitch(
       'sw-wear-diamond-crown',
       Boolean(fishingState.diamondCrownUnlocked && fishingState.wearDiamondCrown),
+    );
+  }
+  if (swWearTwinCrownEl) {
+    setToggleSwitch(
+      'sw-wear-twin-crown',
+      Boolean(fishingState.twinCrownUnlocked && fishingState.wearTwinCrown),
     );
   }
   const hasGoldRod = Boolean(fishingState.goldRodUnlocked || fishingState.crownUnlocked);
@@ -1372,11 +2322,15 @@ function syncFishingUI(): void {
   }
 
   // Scheme D Hero Tile 1: Fishing
+  const fishingVisitLocked = visitLocked && !fishingState.active;
   if (tileModeFishingEl) {
     tileModeFishingEl.classList.toggle('is-active', fishingState.active);
+    tileModeFishingEl.classList.toggle('is-visit-locked', fishingVisitLocked);
   }
   if (btnTileFishingEl) {
     btnTileFishingEl.setAttribute('aria-pressed', fishingState.active ? 'true' : 'false');
+    btnTileFishingEl.setAttribute('aria-disabled', fishingVisitLocked ? 'true' : 'false');
+    btnTileFishingEl.title = fishingVisitLocked ? visitLockNotice : '';
   }
   if (tileFishingTitleEl) {
     tileFishingTitleEl.textContent = fishingState.active
@@ -1384,7 +2338,8 @@ function syncFishingUI(): void {
       : t('menu.tile_fishing_title');
   }
   if (tileFishingSubEl) {
-    tileFishingSubEl.textContent = castsSummaryText;
+    tileFishingSubEl.textContent = fishingVisitLocked ? visitLockSub : castsSummaryText;
+    tileFishingSubEl.title = fishingVisitLocked ? visitLockNotice : '';
   }
 
   document.querySelectorAll<HTMLButtonElement>('[data-fishrule]').forEach((btn) => {
@@ -1416,12 +2371,17 @@ function syncFishingUI(): void {
   // Primary Fishing CTA
   if (btnToggleFishingEl) {
     btnToggleFishingEl.classList.toggle('is-active', fishingState.active);
+    btnToggleFishingEl.classList.toggle('is-visit-locked', fishingVisitLocked);
     btnToggleFishingEl.setAttribute('aria-pressed', fishingState.active ? 'true' : 'false');
+    btnToggleFishingEl.setAttribute('aria-disabled', fishingVisitLocked ? 'true' : 'false');
+    btnToggleFishingEl.title = fishingVisitLocked ? visitLockNotice : '';
   }
   if (btnToggleFishingLabelEl) {
     btnToggleFishingLabelEl.textContent = fishingState.active
       ? t('menu.fishing_stop_btn')
-      : t('menu.fishing_start_btn');
+      : fishingVisitLocked
+        ? visitLockCta
+        : t('menu.fishing_start_btn');
   }
 
   // Reel & Play mode segments
@@ -1451,7 +2411,11 @@ function syncFishingUI(): void {
   if (fishDexStripEl) {
     fishDexStripEl.classList.toggle(
       'has-crown',
-      Boolean(fishingState.crownUnlocked || fishingState.diamondCrownUnlocked),
+      Boolean(
+        fishingState.crownUnlocked ||
+          fishingState.diamondCrownUnlocked ||
+          fishingState.twinCrownUnlocked,
+      ),
     );
   }
   if (dexPillCrownEl) {
@@ -1469,6 +2433,13 @@ function syncFishingUI(): void {
     dexPillDiamondCrownEl.title = hasDiamond ? t('menu.diamond_rod_tip') : '';
     dexPillDiamondCrownEl.classList.toggle('hidden', !hasDiamond);
     dexPillDiamondCrownEl.classList.toggle('is-unlocked', hasDiamond);
+  }
+  if (dexPillTwinCrownEl) {
+    const hasTwin = Boolean(fishingState.twinCrownUnlocked);
+    dexPillTwinCrownEl.textContent = getTwinCrownDexPillText();
+    dexPillTwinCrownEl.title = hasTwin ? getTwinCrownDexPillTip() : '';
+    dexPillTwinCrownEl.classList.toggle('hidden', !hasTwin);
+    dexPillTwinCrownEl.classList.toggle('is-unlocked', hasTwin);
   }
 
   // 3-Flavor ready-to-feed cat treat stock (caught fish auto-converts directly)
@@ -1489,16 +2460,22 @@ function syncFishingUI(): void {
   const isNonCat = isNonCatBreedId(settings.catBreed);
   const selectedStock = fishingState.treatBag[activeFlavor] + fishingState.ingredients[activeFlavor];
   const canFeed = !isNonCat && selectedStock >= 1;
+  const treatVisitLocked = visitLocked && !isNonCat;
   if (btnFeedTreatEl) {
-    btnFeedTreatEl.disabled = !canFeed;
-    btnFeedTreatEl.classList.toggle('is-empty', !canFeed);
+    btnFeedTreatEl.disabled = isNonCat || (!treatVisitLocked && !canFeed);
+    btnFeedTreatEl.classList.toggle('is-empty', !treatVisitLocked && !canFeed);
+    btnFeedTreatEl.classList.toggle('is-visit-locked', treatVisitLocked);
+    btnFeedTreatEl.setAttribute('aria-disabled', isNonCat || treatVisitLocked || !canFeed ? 'true' : 'false');
+    btnFeedTreatEl.title = treatVisitLocked ? visitLockNotice : '';
   }
   if (btnFeedTreatLabelEl) {
     btnFeedTreatLabelEl.textContent = isNonCat
       ? t('menu.treat_feed_cats_only')
-      : canFeed
-        ? t('menu.treat_feed_action')
-        : t('menu.treat_feed_empty');
+      : treatVisitLocked
+        ? visitLockCta
+        : canFeed
+          ? t('menu.treat_feed_action')
+          : t('menu.treat_feed_empty');
   }
 
   // Scheme D Hero Tile 2: Feed Treat + Collapsible Flavor Summary Pill
@@ -1508,13 +2485,17 @@ function syncFishingUI(): void {
     : `${activeFlavorName} ×${selectedStock}`;
   if (tileModeTreatEl) {
     tileModeTreatEl.classList.toggle('is-disabled', isNonCat);
-    tileModeTreatEl.classList.toggle('is-empty', !isNonCat && selectedStock <= 0);
+    tileModeTreatEl.classList.toggle('is-visit-locked', treatVisitLocked);
+    tileModeTreatEl.classList.toggle('is-empty', !isNonCat && !treatVisitLocked && selectedStock <= 0);
   }
   if (btnTileTreatEl) {
     btnTileTreatEl.disabled = isNonCat;
+    btnTileTreatEl.setAttribute('aria-disabled', isNonCat || treatVisitLocked ? 'true' : 'false');
+    btnTileTreatEl.title = treatVisitLocked ? visitLockNotice : '';
   }
   if (tileTreatSubEl) {
-    tileTreatSubEl.textContent = treatSubText;
+    tileTreatSubEl.textContent = treatVisitLocked ? visitLockSub : treatSubText;
+    tileTreatSubEl.title = treatVisitLocked ? visitLockNotice : '';
   }
   if (treatSummaryPillEl) {
     treatSummaryPillEl.textContent = treatSubText;
@@ -1522,15 +2503,19 @@ function syncFishingUI(): void {
   }
 
   // Scheme D Hero Tile 3: Built-in Default Concert Grand Piano (permanent, non-removable)
-  const pianoUnsupported = isOpenCharacterSkinId(settings.catBreed);
+  const pianoUnsupported = isOpen2DOnlySkinId(settings.catBreed);
+  const pianoVisitLocked = visitLocked && !pianoActive && !pianoUnsupported;
   const isZhLoc = getActiveLocale().toLowerCase().startsWith('zh');
   if (tileModePianoEl) {
     tileModePianoEl.classList.toggle('is-active', pianoActive && !pianoUnsupported);
     tileModePianoEl.classList.toggle('is-disabled', pianoUnsupported);
+    tileModePianoEl.classList.toggle('is-visit-locked', pianoVisitLocked);
   }
   if (btnTilePianoEl) {
     btnTilePianoEl.disabled = pianoUnsupported;
     btnTilePianoEl.setAttribute('aria-pressed', pianoActive && !pianoUnsupported ? 'true' : 'false');
+    btnTilePianoEl.setAttribute('aria-disabled', pianoUnsupported || pianoVisitLocked ? 'true' : 'false');
+    btnTilePianoEl.title = pianoVisitLocked ? visitLockNotice : '';
   }
   if (tilePianoTitleEl) {
     tilePianoTitleEl.textContent =
@@ -1539,20 +2524,25 @@ function syncFishingUI(): void {
         : isZhLoc ? '猫猫钢琴厅' : 'Cat Piano';
   }
   if (tilePianoSubEl) {
+    const isOpen3DSkin =
+      isOpenCharacterSkinId(settings.catBreed) && !isOpen2DOnlySkinId(settings.catBreed);
     const is2DPianoNow =
       settings.catBreed === 'dafeiyu' ||
-      (settings.renderMode === '2d' && settings.catBreed !== 'naiwa');
+      (settings.renderMode === '2d' && settings.catBreed !== 'naiwa' && !isOpen3DSkin);
     if (pianoUnsupported) {
-      tilePianoSubEl.textContent = isZhLoc ? '暂不支持开放角色' : 'Open skins unsupported';
+      tilePianoSubEl.textContent = isZhLoc ? '暂不支持 2D 开放角色' : '2D open skins unsupported';
     } else if (pianoActive) {
       tilePianoSubEl.textContent = pianoPieceTitle
         ? isZhLoc ? `演奏中 · ${pianoPieceTitle}` : `Playing · ${pianoPieceTitle}`
         : isZhLoc ? '演奏中 · 点此退出' : 'Playing · Exit';
+    } else if (pianoVisitLocked) {
+      tilePianoSubEl.textContent = visitLockSub;
     } else {
       tilePianoSubEl.textContent = is2DPianoNow
         ? isZhLoc ? '2D 沙龙钢琴' : '2D Salon Piano'
         : isZhLoc ? '3D 三角钢琴' : '3D Grand Piano';
     }
+    tilePianoSubEl.title = pianoVisitLocked ? visitLockNotice : '';
   }
   if (btnPianoDockPinEl) {
     const pinned = isSkillPinnedToDock(CAT_PIANO_SKILL_ID);
@@ -1596,7 +2586,8 @@ function syncInteractCollapseUI(): void {
       if (settings.collarColor && settings.collarColor !== 'none') extras.push('🔔');
       if (settings.headphoneMode === 'on') extras.push('🎧');
     }
-    if (fishingState.diamondCrownUnlocked && fishingState.wearDiamondCrown) extras.push('💎');
+    if (fishingState.twinCrownUnlocked && fishingState.wearTwinCrown) extras.push('🐚');
+    else if (fishingState.diamondCrownUnlocked && fishingState.wearDiamondCrown) extras.push('💎');
     else if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
     if (knittingState.santaHatUnlocked && knittingState.wearSantaHat) extras.push('🎅');
     if (
@@ -1608,6 +2599,23 @@ function syncInteractCollapseUI(): void {
     }
     styleSummaryPillEl.textContent = extras.join(' ');
     styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style || extras.length === 0);
+  }
+
+  if (displaySummaryPillEl) {
+    const isNonCatNow = isNonCatBreedId(settings.catBreed);
+    const dimLabel = isNonCatNow
+      ? settings.catBreed === 'dafeiyu'
+        ? '2D'
+        : '3D'
+      : settings.renderMode === '2d'
+        ? t('menu.render_2d_short')
+        : t('menu.render_3d_short');
+    const scalePct = Math.round(Math.max(20, Math.min(200, settings.scale * 100)));
+    const opacityPct = Math.round(Math.max(20, Math.min(100, (settings.opacity ?? 1) * 100)));
+    displaySummaryPillEl.textContent =
+      opacityPct < 100
+        ? `${dimLabel} · ${scalePct}% · ${opacityPct}%`
+        : `${dimLabel} · ${scalePct}%`;
   }
 
   const tailMode: TailKeyMode =
@@ -1630,26 +2638,49 @@ function syncInteractCollapseUI(): void {
     sysSumAudioEl.textContent = settings.soundMuted ? t('menu.muted_short') : `${volPct}%`;
   }
 
+  const fpsLabel = t(
+    settings.fpsCap === 30
+      ? 'menu.fps_eco'
+      : settings.fpsCap === 60
+        ? 'menu.fps_60'
+        : settings.fpsCap === 999
+          ? 'menu.fps_uncapped'
+          : 'menu.fps_auto',
+  );
+  if (sysSumVisualEl) {
+    sysSumVisualEl.textContent = settings.showKeyBubbles
+      ? `${fpsLabel} · ${t('menu.toggle_bubbles')}`
+      : fpsLabel;
+  }
+
   if (sysSumPrivacyEl) {
     if (petRuntimeStatus.pausedGuard) {
       sysSumPrivacyEl.textContent = t('menu.summary_startup_paused');
       sysSumPrivacyEl.className = 'sys-acc-summary is-warn';
     } else {
-      const privacyLabel = t(
-        settings.privacyPasswordGuard !== false ? 'menu.summary_privacy_on' : 'menu.summary_privacy_off',
-      );
-      const fpsLabel = t(
-        settings.fpsCap === 30
-          ? 'menu.fps_eco'
-          : settings.fpsCap === 60
-            ? 'menu.fps_60'
-            : settings.fpsCap === 999
-              ? 'menu.fps_uncapped'
-              : 'menu.fps_auto',
-      );
-      sysSumPrivacyEl.textContent = `${privacyLabel} · ${fpsLabel}`;
+      const captureHideSupported =
+        adminStatus.captureExclusionSupported !== undefined
+          ? adminStatus.captureExclusionSupported
+          : isWindowsPlatform() || isMacPlatform();
+      const captureHideOn = captureHideSupported && Boolean(settings.hideFromCapture);
+      const privacyOn = settings.privacyPasswordGuard !== false;
+      if (captureHideOn && privacyOn) {
+        sysSumPrivacyEl.textContent = `${t('menu.summary_privacy_on')} · ${t('menu.summary_capture_hide_on')}`;
+      } else if (captureHideOn) {
+        sysSumPrivacyEl.textContent = t('menu.summary_capture_hide_on');
+      } else {
+        sysSumPrivacyEl.textContent = t(
+          privacyOn ? 'menu.summary_privacy_on' : 'menu.summary_privacy_off',
+        );
+      }
       sysSumPrivacyEl.className = 'sys-acc-summary';
     }
+  }
+
+  if (sysSumMaintEl) {
+    const petVis = petRuntimeStatus.visible && !petRuntimeStatus.pausedGuard;
+    sysSumMaintEl.textContent = petVis ? t('menu.sys_maint_summary') : t('menu.pet_hidden_banner');
+    sysSumMaintEl.className = petVis ? 'sys-acc-summary' : 'sys-acc-summary is-warn';
   }
 
   if (sysSumStreamEl) {
@@ -1786,9 +2817,12 @@ function syncDisplaySelectorUI(): void {
 
 function syncUI(): void {
   setActiveLocale(settings.language, resolvedBackendLocale);
-  document.documentElement.dir = localeDirection(getActiveLocale());
+  const curLoc = getActiveLocale();
+  document.documentElement.lang = curLoc;
+  document.documentElement.dir = localeDirection(curLoc);
   applyDomTranslations();
   syncCustomBilingualLabels();
+  syncFollowPopoverUI();
 
   if (lockKbdEl) {
     lockKbdEl.textContent = isMacPlatform() ? 'Option' : 'Alt';
@@ -1808,6 +2842,15 @@ function syncUI(): void {
   });
 
   setToggleSwitch('sw-privacy', settings.privacyPasswordGuard !== false);
+  setToggleSwitch('sw-hide-from-capture', Boolean(settings.hideFromCapture));
+  const swHideFromCaptureEl = document.getElementById('sw-hide-from-capture');
+  if (swHideFromCaptureEl) {
+    const captureHideSupported =
+      adminStatus.captureExclusionSupported !== undefined
+        ? adminStatus.captureExclusionSupported
+        : isWindowsPlatform() || isMacPlatform();
+    swHideFromCaptureEl.classList.toggle('hidden', !captureHideSupported);
+  }
   setToggleSwitch('sw-bubbles', settings.showKeyBubbles);
   setToggleSwitch('sw-lock', settings.clickThroughLocked);
   setToggleSwitch('sw-sound', settings.soundEnabled);
@@ -1827,6 +2870,7 @@ function syncUI(): void {
   syncPetRuntimeUI();
   syncDisplaySelectorUI();
   setToggleSwitch('sw-mcp', settings.mcpEnabled);
+  setToggleSwitch('sw-ask-bubble', Boolean(settings.mcpEnabled && settings.askBubbleEnabled));
   setToggleSwitch('sw-obs', Boolean(settings.obsEnabled));
   setToggleSwitch('sw-obs-hide', Boolean(settings.obsEnabled && settings.obsHidePet));
   setToggleSwitch('sw-live', Boolean(settings.liveCaptureEnabled));
@@ -1841,7 +2885,9 @@ function syncUI(): void {
   const macDiagText = t('menu.mac_input_diag');
   const waylandDiagText = t('menu.wayland_input_hint');
   const showWaylandDiag = !adminStatus.supported && !adminStatus.macInputDiag && Boolean(adminStatus.linuxWaylandInputHint);
-  const showHeaderShield = adminStatus.supported || Boolean(adminStatus.macInputDiag) || showWaylandDiag;
+  // Deduplicate Windows game-capture button: Windows uses the descriptive footer pill (`🎮 捕获游戏`),
+  // while macOS / Linux Wayland keep the top-bar shield icon for input diagnostics.
+  const showHeaderShield = Boolean(adminStatus.macInputDiag) || showWaylandDiag;
   if (btnHeaderAdminEl) {
     btnHeaderAdminEl.classList.toggle('hidden', !showHeaderShield);
     btnHeaderAdminEl.classList.toggle('is-elevated', adminStatus.supported && adminStatus.elevated);
@@ -2043,8 +3089,11 @@ function syncUI(): void {
       isNaiwa &&
         !fishingState.crownUnlocked &&
         !fishingState.diamondCrownUnlocked &&
-        !knittingState.santaHatUnlocked,
+        !fishingState.twinCrownUnlocked &&
+        !knittingState.santaHatUnlocked &&
+        getCompatiblePlazaAccessoryCount() === 0,
     );
+  syncAppearanceSubtabs();
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
     collarRowEl.classList.toggle('hidden', isNonCat);
@@ -2065,9 +3114,10 @@ function syncUI(): void {
     nameTagClearBtnEl.classList.toggle('hidden', displayedVal.length === 0);
   }
   if (nameTagMatRowEl) {
+    const hasPlazaNeck = hasActivePlazaNeckAccessory();
     nameTagMatRowEl.classList.toggle(
       'hidden',
-      isNonCat || !!activeTagEntry.hidden || activeTagEntry.name.length === 0 || collarColor === 'none',
+      isNonCat || !!activeTagEntry.hidden || activeTagEntry.name.length === 0 || (collarColor === 'none' && !hasPlazaNeck),
     );
   }
   document.querySelectorAll<HTMLButtonElement>('[data-tagmat]').forEach((btn) => {
@@ -2102,9 +3152,9 @@ function syncUI(): void {
     if (!companionEnabled) {
       tileCompanionSubEl.textContent = isZhLoc ? '已关闭' : 'Off';
     } else if (lampOn) {
-      tileCompanionSubEl.textContent = isZhLoc ? '已开启 · 夜灯' : 'On · Night Lamp';
+      tileCompanionSubEl.textContent = isZhLoc ? '气泡 · 夜灯' : 'Chat · Lamp';
     } else {
-      tileCompanionSubEl.textContent = isZhLoc ? '已开启' : 'On';
+      tileCompanionSubEl.textContent = isZhLoc ? '仅气泡' : 'Chat only';
     }
   }
   const nightLampBtn = document.getElementById('btn-companion-night-lamp') as HTMLButtonElement | null;
@@ -2368,7 +3418,7 @@ async function bootstrap(): Promise<void> {
     const tabBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-tab]');
     if (tabBtn) {
       const next = tabBtn.dataset.tab;
-      if (next === 'appearance' || next === 'interact' || next === 'system') {
+      if (next === 'appearance' || next === 'interact' || next === 'visit' || next === 'system') {
         userTabClickEpoch += 1;
         if (next !== 'interact') {
           clearSkillWorkflowActive();
@@ -2389,6 +3439,30 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    const breedSubBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-breedsub]');
+    if (breedSubBtn) {
+      const nextSub = breedSubBtn.dataset.breedsub;
+      if (nextSub === 'adopted' || nextSub === 'builtin') {
+        breedSubtabUserPicked = true;
+        activeBreedSubtab = nextSub;
+        saveLastBreedSubtab(nextSub);
+        syncAppearanceSubtabs();
+      }
+      return;
+    }
+
+    const accSubBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-accsub]');
+    if (accSubBtn) {
+      const nextSub = accSubBtn.dataset.accsub;
+      if (nextSub === 'base' || nextSub === 'plaza') {
+        accSubtabUserPicked = true;
+        activeAccSubtab = nextSub;
+        saveLastAccSubtab(nextSub);
+        syncAppearanceSubtabs();
+      }
+      return;
+    }
+
     const collapseBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-collapse-toggle]');
     if (collapseBtn) {
       if (e.detail > 0) collapseBtn.blur();
@@ -2399,7 +3473,17 @@ async function bootstrap(): Promise<void> {
         }
         const nextCollapsed = !interactCollapsed[section];
         interactCollapsed[section] = nextCollapsed;
-        // Keep the 4 top Hero inline drawers mutually exclusive so Interact tab stays ultra clean
+        // Keep the 3 Appearance cards (Characters / Accessories / Display) mutually exclusive
+        if (!nextCollapsed && (section === 'style' || section === 'display')) {
+          if (!breedCollapsed) {
+            breedCollapsed = true;
+            saveBreedCollapsed(true);
+            renderBreedPills();
+          }
+          if (section !== 'style') interactCollapsed.style = true;
+          if (section !== 'display') interactCollapsed.display = true;
+        }
+        // Keep the top Hero inline drawers mutually exclusive so Interact tab stays ultra clean
         if (!nextCollapsed && (section === 'fishing' || section === 'treat' || section === 'piano' || section === 'companionMode')) {
           if (section !== 'fishing') interactCollapsed.fishing = true;
           if (section !== 'treat') interactCollapsed.treat = true;
@@ -2522,6 +3606,9 @@ async function bootstrap(): Promise<void> {
 
       const hudModeAttr = target.dataset.hudmode;
       if (hudModeAttr === 'auto' || hudModeAttr === 'always' || hudModeAttr === 'hidden') {
+        if (hudModeAttr !== 'hidden') {
+          hudHotkeyDrawerOpen = false;
+        }
         void applySettingsPatch({ desktopHudMode: hudModeAttr });
         return;
       }
@@ -2620,6 +3707,9 @@ async function bootstrap(): Promise<void> {
       switch (target.dataset.action) {
         case 'toggle-privacy':
           void applySettingsPatch({ privacyPasswordGuard: !(settings.privacyPasswordGuard !== false) });
+          break;
+        case 'toggle-hide-from-capture':
+          void applySettingsPatch({ hideFromCapture: !settings.hideFromCapture });
           break;
         case 'toggle-bubbles':
           void applySettingsPatch({ showKeyBubbles: !settings.showKeyBubbles });
@@ -2757,8 +3847,15 @@ async function bootstrap(): Promise<void> {
         case 'toggle-mcp':
           void applySettingsPatch({ mcpEnabled: !settings.mcpEnabled });
           break;
+        case 'toggle-ask-bubble':
+          void applySettingsPatch({ askBubbleEnabled: !settings.askBubbleEnabled });
+          break;
         case 'toggle-switch-animation':
           void applySettingsPatch({ laoWuHandover: settings.laoWuHandover === false });
+          break;
+        case 'toggle-hud-hotkey-row':
+          hudHotkeyDrawerOpen = !hudHotkeyDrawerOpen;
+          renderHudHotkeyUI();
           break;
         case 'copy-mcp':
           void copyMcpConfig();
@@ -2769,18 +3866,244 @@ async function bootstrap(): Promise<void> {
         case 'open-wardrobe':
           void invoke('open_wardrobe_window').catch(() => {});
           break;
+        case 'copy-visit-uid': {
+          void resolveCanonicalMenuVisitUid(inTauriMode).then((uid) =>
+            copyTextToClipboard(uid).then((ok) => {
+              if (ok) {
+                showMenuVisitBanner(`✓ 已复制 ${uid}！快发给好友`, 'ok', false);
+              }
+            }),
+          );
+          break;
+        }
+        case 'visit-knock': {
+          const knockBtn = document.getElementById('btn-visit-knock') as HTMLButtonElement | null;
+          if (knockBtn?.classList.contains('is-waiting')) {
+            cancelMenuOutgoingKnock();
+            break;
+          }
+          const input = document.getElementById('visit-target-uid-input') as HTMLInputElement | null;
+          const uid = normalizeUidInput(input?.value || '');
+          if (!UID_PATTERN.test(uid)) {
+            showMenuVisitBanner('请输入正确的好友 UID（如 KC-7K9M3P2）', 'error', false);
+            if (input) {
+              input.classList.remove('is-shake');
+              void input.offsetWidth;
+              input.classList.add('is-shake');
+              input.focus();
+            }
+            break;
+          }
+          if (input) input.value = uid;
+          const savedMatch = (lastMenuVisitSnap?.savedFriends ?? getSavedFriends()).find((f) => f.uid === uid);
+          const recentMatch = (lastMenuVisitSnap?.recentFriends ?? getRecentFriends()).find((f) => f.uid === uid);
+          const displayLabel = savedMatch
+            ? savedMatch.remark || savedMatch.lastNick || uid
+            : recentMatch?.nick;
+          startOptimisticMenuKnock(uid, displayLabel);
+          void sendVisitMenuCmd({ action: 'knock', targetUid: uid, mode: 'desk' });
+          break;
+        }
+        case 'visit-cancel-knock':
+          cancelMenuOutgoingKnock();
+          break;
+        case 'visit-dismiss-notice':
+          showMenuVisitBanner('', 'info', false);
+          void sendVisitMenuCmd({ action: 'clear-notice' });
+          break;
+        case 'visit-save-friend': {
+          const uidInput = document.getElementById('visit-target-uid-input') as HTMLInputElement | null;
+          const uid = normalizeUidInput(uidInput?.value || '');
+          if (!UID_PATTERN.test(uid)) {
+            showMenuVisitBanner('请输入正确的好友 UID（如 KC-7K9M3P2）', 'error', false);
+            if (uidInput) {
+              uidInput.classList.remove('is-shake');
+              void uidInput.offsetWidth;
+              uidInput.classList.add('is-shake');
+              uidInput.focus();
+            }
+            break;
+          }
+          if (uidInput) uidInput.value = uid;
+          const myUid = lastMenuVisitSnap?.myUid || readStoredLocalVisitUid();
+          if (myUid && uid === myUid) {
+            showMenuVisitBanner('不能加自己为好友哦~', 'warn', false);
+            break;
+          }
+          showMenuVisitBanner(`📨 正在向 ${uid} 发送好友申请，等待对方同意…`, 'waiting', false);
+          void sendVisitMenuCmd({ action: 'send-uid-friend-req', targetUid: uid, note: '' });
+          break;
+        }
+        case 'visit-save-current-peer': {
+          const peer = lastMenuVisitSnap?.room?.peer;
+          if (!peer || !UID_PATTERN.test(peer.uid)) break;
+          showMenuVisitBanner(`📨 已向「${peer.nick}」发送好友申请，等待对方同意…`, 'waiting', false);
+          void sendVisitMenuCmd({ action: 'send-uid-friend-req', targetUid: peer.uid, note: '刚刚一起串门呀~' });
+          break;
+        }
+        case 'visit-switch-subtab': {
+          const rawTab = target.dataset.subtab;
+          if (rawTab === 'friends' || rawTab === 'match') {
+            visitSubTab = rawTab;
+            saveLastVisitSubtab(rawTab);
+            syncVisitSubtabDom(lastMenuVisitSnap);
+          }
+          break;
+        }
+        case 'visit-cycle-door-policy': {
+          if (target.dataset.mode === 'match-scope' || isVisitMatchScopeHeader(lastMenuVisitSnap)) {
+            break;
+          }
+          const cur = normalizeVisitDoorPolicy(lastMenuVisitSnap?.doorPolicy ?? getSavedVisitDoorPolicy());
+          const order: VisitDoorPolicy[] = ['friends', 'all', 'dnd'];
+          const nextPolicy = order[(order.indexOf(cur) + 1) % order.length];
+          const policy = saveVisitDoorPolicy(nextPolicy);
+          void sendVisitMenuCmd({ action: 'set-door-policy', policy });
+          const label =
+            policy === 'friends'
+              ? '⭐ 已切为「仅好友可敲门」，防陌生人打扰'
+              : policy === 'dnd'
+                ? '🌙 已开启串门勿扰模式'
+                : '🔓 已允许凭 UID 敲门串门';
+          if (lastMenuVisitSnap) {
+            const nextFriends =
+              policy === 'dnd' && lastMenuVisitSnap.phase === 'idle' && !lastMenuVisitSnap.outgoingKnock && !lastMenuVisitSnap.matching
+                ? (lastMenuVisitSnap.savedFriends ?? []).map((f) => (f.online ? { ...f, online: false } : f))
+                : lastMenuVisitSnap.savedFriends;
+            renderMenuVisitSnapshot({ ...lastMenuVisitSnap, doorPolicy: policy, savedFriends: nextFriends });
+          } else {
+            syncDoorCycleBtn(policy);
+            document.getElementById('visit-card')?.classList.toggle('is-visit-dnd', policy === 'dnd' && visitSubTab === 'friends');
+          }
+          showMenuVisitBanner(label, 'info', false);
+          break;
+        }
+        case 'visit-set-door-policy': {
+          const policy = saveVisitDoorPolicy(normalizeVisitDoorPolicy(target.dataset.policy));
+          void sendVisitMenuCmd({ action: 'set-door-policy', policy });
+          const label =
+            policy === 'friends'
+              ? '⭐ 已切为「仅好友可敲门」，防路人打扰'
+              : policy === 'dnd'
+                ? '🌙 已开启串门勿扰模式'
+                : '🔓 已允许凭 UID 敲门串门';
+          if (lastMenuVisitSnap) {
+            const nextFriends =
+              policy === 'dnd' && lastMenuVisitSnap.phase === 'idle' && !lastMenuVisitSnap.outgoingKnock && !lastMenuVisitSnap.matching
+                ? (lastMenuVisitSnap.savedFriends ?? []).map((f) => (f.online ? { ...f, online: false } : f))
+                : lastMenuVisitSnap.savedFriends;
+            renderMenuVisitSnapshot({ ...lastMenuVisitSnap, doorPolicy: policy, savedFriends: nextFriends });
+          }
+          showMenuVisitBanner(label, 'info', false);
+          break;
+        }
+        case 'visit-pick-vibe': {
+          const vibe = normalizeMenuMatchVibe(target.dataset.vibe);
+          if (lastMenuVisitSnap?.matching) {
+            if (vibe !== selectedMenuMatchVibe) {
+              const hintEl = document.getElementById('visit-match-vibe-hint');
+              if (hintEl) {
+                hintEl.textContent = '⏳ 正在匹配中，点上方取消后再切换玩法';
+              }
+            }
+            break;
+          }
+          // Clicking an already-selected intent toggles back to pure full-pool random matching ('any')
+          selectedMenuMatchVibe = selectedMenuMatchVibe === vibe ? 'any' : vibe;
+          saveLastVisitMatchVibe(selectedMenuMatchVibe);
+          renderMenuMatchVibeGrid(lastMenuVisitSnap);
+          break;
+        }
+        case 'visit-match-toggle': {
+          if (lastMenuVisitSnap?.matching) {
+            void sendVisitMenuCmd({ action: 'match-cancel' });
+          } else {
+            const picked = resolveMenuMatchVibeOption(selectedMenuMatchVibe);
+            const bannerText =
+              selectedMenuMatchVibe === 'any'
+                ? '🎲 正在加入全形态匿名盲盒匹配池…'
+                : `${picked.emoji} 正在匹配「${picked.ctaLabel}」，同选玩家将直接开局…`;
+            showMenuVisitBanner(bannerText, 'waiting', false);
+            void sendVisitMenuCmd({ action: 'match-join', vibe: selectedMenuMatchVibe });
+          }
+          break;
+        }
+        case 'visit-friend-request': {
+          void sendVisitMenuCmd({ action: 'friend-request' });
+          break;
+        }
+        case 'visit-friend-accept': {
+          void sendVisitMenuCmd({ action: 'friend-reply', accept: true });
+          break;
+        }
+        case 'visit-friend-decline': {
+          void sendVisitMenuCmd({ action: 'friend-reply', accept: false });
+          break;
+        }
+        case 'visit-send-preset': {
+          const presetId = target.dataset.preset || '';
+          if (presetId) {
+            void sendVisitMenuCmd({ action: 'send-preset-bubble', presetId });
+          }
+          break;
+        }
+        case 'visit-accept':
+          void sendVisitMenuCmd({ action: 'accept' });
+          closeMenu();
+          break;
+        case 'visit-decline':
+          void sendVisitMenuCmd({ action: 'decline' });
+          break;
+        case 'visit-leave':
+          void sendVisitMenuCmd({ action: 'leave' });
+          break;
+        case 'visit-open-piano':
+          void sendVisitMenuCmd({ action: 'open-piano-coop' });
+          closeMenu();
+          break;
+        case 'visit-send-bubble': {
+          const input = document.getElementById('visit-bubble-input') as HTMLInputElement | null;
+          const txt = (input?.value || '').trim().slice(0, 24);
+          if (!txt) break;
+          if (input) input.value = '';
+          void sendVisitMenuCmd({ action: 'send-bubble', text: txt });
+          break;
+        }
+        case 'visit-demo-knock':
+          void sendVisitMenuCmd({ action: 'demo-knock', breed: 'orange-tabby', nick: '大橘猫' });
+          closeMenu();
+          break;
         case 'open-tail-picker':
           void invoke('open_tail_picker_from_menu');
           break;
         case 'toggle-fishing':
+          if (!fishingState.active && isVisitMultiplayerLocked()) {
+            showSoloGameVisitLockNotice();
+            break;
+          }
           void sendFishingCommand({ action: fishingState.active ? 'stop' : 'start' });
+          break;
+        case 'toggle-teaser-wand':
+          if (!teaserWandState.active && isVisitMultiplayerLocked()) {
+            showSoloGameVisitLockNotice();
+            break;
+          }
+          void sendTeaserWandCommand({ action: teaserWandState.active ? 'stop' : 'start' });
           break;
         case 'toggle-cafe':
           if (settings.catBreed === 'dafeiyu' || isOpenCharacterSkinId(settings.catBreed)) break;
+          if (!cafeActive && isVisitMultiplayerLocked()) {
+            showSoloGameVisitLockNotice();
+            break;
+          }
           void sendFishingCommand({ action: cafeActive ? 'cafe-stop' : 'cafe-start' });
           break;
         case 'toggle-piano':
-          if (isOpenCharacterSkinId(settings.catBreed)) break;
+          if (isOpen2DOnlySkinId(settings.catBreed)) break;
+          if (!pianoActive && isVisitMultiplayerLocked()) {
+            showSoloGameVisitLockNotice();
+            break;
+          }
           void sendFishingCommand({ action: pianoActive ? 'piano-stop' : 'piano-start' });
           break;
         case 'toggle-piano-dock': {
@@ -2810,6 +4133,10 @@ async function bootstrap(): Promise<void> {
         }
         case 'feed-treat': {
           if (isNonCatBreedId(settings.catBreed)) break;
+          if (isVisitMultiplayerLocked()) {
+            showSoloGameVisitLockNotice();
+            break;
+          }
           const flavor = normalizeTreatFlavor(settings.treatFlavor);
           if (fishingState.treatBag[flavor] >= 1 || fishingState.ingredients[flavor] >= 1) {
             void sendFishingCommand({ action: 'feed-treat', flavor });
@@ -2828,6 +4155,9 @@ async function bootstrap(): Promise<void> {
             if (nextWear && fishingState.wearDiamondCrown) {
               fishingState.wearDiamondCrown = false;
             }
+            if (nextWear && fishingState.wearTwinCrown) {
+              fishingState.wearTwinCrown = false;
+            }
             if (nextWear && knittingState.wearSantaHat) {
               knittingState = { ...knittingState, wearSantaHat: false };
               broadcastKnittingState(knittingState);
@@ -2844,6 +4174,9 @@ async function bootstrap(): Promise<void> {
             if (nextWear && fishingState.wearCrown) {
               fishingState.wearCrown = false;
             }
+            if (nextWear && fishingState.wearTwinCrown) {
+              fishingState.wearTwinCrown = false;
+            }
             if (nextWear && knittingState.wearSantaHat) {
               knittingState = { ...knittingState, wearSantaHat: false };
               broadcastKnittingState(knittingState);
@@ -2851,6 +4184,25 @@ async function bootstrap(): Promise<void> {
             syncFishingUI();
             syncInteractCollapseUI();
             void sendFishingCommand({ action: 'toggle-diamond-crown', wear: nextWear });
+          }
+          break;
+        case 'toggle-wear-twin-crown':
+          if (fishingState.twinCrownUnlocked) {
+            const nextWear = !fishingState.wearTwinCrown;
+            fishingState.wearTwinCrown = nextWear;
+            if (nextWear && fishingState.wearCrown) {
+              fishingState.wearCrown = false;
+            }
+            if (nextWear && fishingState.wearDiamondCrown) {
+              fishingState.wearDiamondCrown = false;
+            }
+            if (nextWear && knittingState.wearSantaHat) {
+              knittingState = { ...knittingState, wearSantaHat: false };
+              broadcastKnittingState(knittingState);
+            }
+            syncFishingUI();
+            syncInteractCollapseUI();
+            void sendFishingCommand({ action: 'toggle-twin-crown', wear: nextWear });
           }
           break;
         case 'toggle-wear-santa-hat':
@@ -2864,6 +4216,10 @@ async function bootstrap(): Promise<void> {
             if (nextWear && fishingState.wearDiamondCrown) {
               fishingState.wearDiamondCrown = false;
               void sendFishingCommand({ action: 'toggle-diamond-crown', wear: false });
+            }
+            if (nextWear && fishingState.wearTwinCrown) {
+              fishingState.wearTwinCrown = false;
+              void sendFishingCommand({ action: 'toggle-twin-crown', wear: false });
             }
             broadcastKnittingState(knittingState);
             syncFishingUI();
@@ -2977,6 +4333,7 @@ async function bootstrap(): Promise<void> {
           break;
         }
         case 'quit':
+          flushCurrentTabScroll();
           void invoke('quit_app');
           break;
       }
@@ -3050,7 +4407,7 @@ async function bootstrap(): Promise<void> {
         [curId]: { ...curEntry, name: clean },
       };
       const patch: Partial<AppSettings> = { catNameTags: nextTags };
-      if (clean.length > 0 && curCollar === 'none') {
+      if (clean.length > 0 && curCollar === 'none' && !hasActivePlazaNeckAccessory()) {
         patch.collarColor = 'red';
       }
       void initReadyPromise.then(() => applySettingsPatch(patch));
@@ -3120,6 +4477,7 @@ async function bootstrap(): Promise<void> {
         window.clearTimeout(nameTagDebounceTimer);
         nameTagDebounceTimer = null;
       }
+      void refreshMenuChatHistory(viewingChatFriendUid, false);
       nameTagComposing = false;
       if (nameTagInputEl) {
         nameTagInputEl.value = '';
@@ -3161,6 +4519,7 @@ async function bootstrap(): Promise<void> {
       loadedRuntime,
       loadedDisplays,
       loadedFishing,
+      loadedTeaserWand,
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
@@ -3179,6 +4538,7 @@ async function bootstrap(): Promise<void> {
         displays: [],
       })),
       invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+      invoke<TeaserWandSnapshot | null>('get_teaser_wand_state').catch(() => null),
     ]);
     settings = loadedSettings;
     loadedWardrobeState = loadedWardrobe;
@@ -3187,6 +4547,9 @@ async function bootstrap(): Promise<void> {
     displaySelectorState = loadedDisplays;
     if (loadedFishing) {
       applyFishingSnapshot(loadedFishing);
+    }
+    if (loadedTeaserWand) {
+      teaserWandState = loadedTeaserWand;
     }
     // Preserve the user's last active tab across closes/restarts; only force Interact during an active skill workflow.
     if (userTabClickEpoch === 0) {
@@ -3219,7 +4582,9 @@ async function bootstrap(): Promise<void> {
     if (qLang) {
       settings.language = qLang;
       setActiveLocale(settings.language, resolvedBackendLocale);
-      document.documentElement.dir = localeDirection(getActiveLocale());
+      const qLoc = getActiveLocale();
+      document.documentElement.lang = qLoc;
+      document.documentElement.dir = localeDirection(qLoc);
     }
     if (params.get('obs') === '1') settings.obsEnabled = true;
     if (params.get('live') === '1') settings.liveCaptureEnabled = true;
@@ -3258,7 +4623,7 @@ async function bootstrap(): Promise<void> {
       }
     }
     const qTab = params.get('tab');
-    if (qTab === 'appearance' || qTab === 'interact' || qTab === 'system') {
+    if (qTab === 'appearance' || qTab === 'interact' || qTab === 'visit' || qTab === 'system') {
       activeTab = qTab;
     } else if (qTab === 'fishing') {
       activeTab = 'interact';
@@ -3415,22 +4780,38 @@ async function bootstrap(): Promise<void> {
       } catch {}
     },
     onRevealImportedSkins: (opts) => {
-      const wasBreedCollapsed = breedCollapsed;
       if (breedCollapsed) {
         breedCollapsed = false;
         saveBreedCollapsed(false);
       }
-      if (opts?.pinnedFirst) {
-        if (builtinBreedsCollapsed) {
-          builtinBreedsCollapsed = false;
-          saveBuiltinBreedsCollapsed(false);
-        }
-        shouldScrollActiveBreed = true;
-      } else if (wasBreedCollapsed) {
-        // When importing from a fully collapsed Appearance view, keep built-in roles folded so Imported Skins opens directly into view
-        builtinBreedsCollapsed = true;
-        saveBuiltinBreedsCollapsed(true);
+      interactCollapsed.style = true;
+      interactCollapsed.display = true;
+      saveInteractCollapsed(interactCollapsed);
+      syncInteractCollapseUI();
+      breedSubtabUserPicked = true;
+      activeBreedSubtab = opts?.pinnedFirst ? 'builtin' : 'adopted';
+      saveLastBreedSubtab(activeBreedSubtab);
+      shouldScrollActiveBreed = true;
+      renderBreedPills();
+      syncAppearanceSubtabs();
+    },
+    onRevealPlazaAccessories: () => {
+      if (!breedCollapsed) {
+        breedCollapsed = true;
+        saveBreedCollapsed(true);
+        renderBreedPills();
       }
+      interactCollapsed.style = false;
+      interactCollapsed.display = true;
+      saveInteractCollapsed(interactCollapsed);
+      syncInteractCollapseUI();
+      accSubtabUserPicked = true;
+      activeAccSubtab = 'plaza';
+      saveLastAccSubtab('plaza');
+      syncAppearanceSubtabs();
+    },
+    onWardrobeDomSynced: () => {
+      syncAppearanceSubtabs();
     },
   });
   if (loadedWardrobeState) {
@@ -3442,16 +4823,45 @@ async function bootstrap(): Promise<void> {
       userTabClickEpoch += 1;
       switchTab('interact');
     },
+    onSwitchToVisitGamesTab: () => {
+      userTabClickEpoch += 1;
+      switchTab('visit');
+    },
+    onInviteCoopSkill: (skill) => {
+      const loc = getActiveLocale();
+      const skillName =
+        skill.name?.[loc] ||
+        skill.name?.['zh-CN'] ||
+        skill.name?.['en-US'] ||
+        Object.values(skill.name || {})[0] ||
+        skill.code ||
+        skill.id;
+      void sendVisitMenuCmd({
+        action: 'invite-coop-skill',
+        pluginId: skill.id,
+        skillCode: skill.code || '',
+        skillName,
+        version: skill.version || '1.0.0',
+      });
+    },
+    onCoopSkillsCountChanged: () => {
+      syncVisitSubtabDom(lastMenuVisitSnap);
+      renderMenuMatchVibeGrid(lastMenuVisitSnap);
+    },
     onCheckAppUpdate: () => {
       void triggerManualUpdateCheck();
     },
     isNonCatBreed: () =>
       settings.catBreed === 'dafeiyu' || isOpenCharacterSkinId(settings.catBreed),
-    isPianoUnsupportedBreed: () => isOpenCharacterSkinId(settings.catBreed),
+    isPianoUnsupportedBreed: () => isOpen2DOnlySkinId(settings.catBreed),
     isCafeActive: () => cafeActive,
     getCafeTodayCups: () => cafeTodayCups,
     onToggleCafeDesktop: () => {
       if (settings.catBreed === 'dafeiyu' || isOpenCharacterSkinId(settings.catBreed)) return;
+      if (!cafeActive && isVisitMultiplayerLocked()) {
+        showSoloGameVisitLockNotice();
+        return;
+      }
       void sendFishingCommand({ action: cafeActive ? 'cafe-stop' : 'cafe-start' });
     },
     onStopCafeDesktop: () => {
@@ -3462,7 +4872,11 @@ async function bootstrap(): Promise<void> {
     isPianoActive: () => pianoActive,
     getPianoPieceTitle: () => pianoPieceTitle,
     onTogglePianoDesktop: () => {
-      if (isOpenCharacterSkinId(settings.catBreed)) return;
+      if (isOpen2DOnlySkinId(settings.catBreed)) return;
+      if (!pianoActive && isVisitMultiplayerLocked()) {
+        showSoloGameVisitLockNotice();
+        return;
+      }
       void sendFishingCommand({ action: pianoActive ? 'piano-stop' : 'piano-start' });
     },
     onStopPianoDesktop: () => {
@@ -3470,16 +4884,25 @@ async function bootstrap(): Promise<void> {
         void sendFishingCommand({ action: 'piano-stop' });
       }
     },
+    onVisitSoloLockedClick: () => {
+      showSoloGameVisitLockNotice();
+    },
   });
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
-  document.documentElement.dir = localeDirection(getActiveLocale());
+  const initLoc = getActiveLocale();
+  document.documentElement.lang = initLoc;
+  document.documentElement.dir = localeDirection(initLoc);
   onLocaleLoaded(() => {
+    const loc = getActiveLocale();
+    document.documentElement.lang = loc;
+    document.documentElement.dir = localeDirection(loc);
     syncUI();
     renderFooterUpdateState();
   });
   syncUI();
   renderFooterUpdateState();
-  switchTab(activeTab);
+  await initMenuVisitDrawer(inTauri);
+  switchTab(activeTab, false);
   resolveInitReady();
 
   if (btnBreedCollapseEl) {
@@ -3489,19 +4912,10 @@ async function bootstrap(): Promise<void> {
       breedCollapsed = !breedCollapsed;
       saveBreedCollapsed(breedCollapsed);
       if (!breedCollapsed) {
-        shouldScrollActiveBreed = true;
-      }
-      renderBreedPills();
-    });
-  }
-
-  if (btnBuiltinBreedsCollapseEl) {
-    btnBuiltinBreedsCollapseEl.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (e.detail > 0) btnBuiltinBreedsCollapseEl.blur();
-      builtinBreedsCollapsed = !builtinBreedsCollapsed;
-      saveBuiltinBreedsCollapsed(builtinBreedsCollapsed);
-      if (!builtinBreedsCollapsed) {
+        interactCollapsed.style = true;
+        interactCollapsed.display = true;
+        saveInteractCollapsed(interactCollapsed);
+        syncInteractCollapseUI();
         shouldScrollActiveBreed = true;
       }
       renderBreedPills();
@@ -3535,6 +4949,215 @@ async function bootstrap(): Promise<void> {
   }
 
   document.getElementById('btn-close-menu')?.addEventListener('click', () => closeMenu());
+
+  if (btnHeaderFollowEl && followPopoverEl) {
+    syncFollowPopoverUI();
+    btnHeaderFollowEl.addEventListener('mouseenter', () => {
+      clearFollowHoverTimers();
+      if (!followPopoverOpen) {
+        followHoverOpenTimer = window.setTimeout(() => {
+          followHoverOpenTimer = null;
+          setFollowPopoverState(true);
+        }, 140);
+      }
+    });
+    btnHeaderFollowEl.addEventListener('mouseleave', () => {
+      if (followPopoverPinned) return;
+      clearFollowHoverTimers();
+      followHoverCloseTimer = window.setTimeout(() => {
+        followHoverCloseTimer = null;
+        setFollowPopoverState(false, false);
+      }, 180);
+    });
+    followPopoverEl.addEventListener('mouseenter', () => {
+      clearFollowHoverTimers();
+    });
+    followPopoverEl.addEventListener('mouseleave', () => {
+      if (followPopoverPinned) return;
+      clearFollowHoverTimers();
+      followHoverCloseTimer = window.setTimeout(() => {
+        followHoverCloseTimer = null;
+        setFollowPopoverState(false, false);
+      }, 180);
+    });
+    btnHeaderFollowEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      clearFollowHoverTimers();
+      if (followPopoverOpen && followPopoverPinned) {
+        setFollowPopoverState(false, false);
+      } else {
+        setFollowPopoverState(true, true);
+      }
+    });
+    followPopoverEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+  }
+
+  btnFollowCopyDyEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void copyTextToClipboard(FOLLOW_DOUYIN_ID)
+      .then((ok) => {
+        if (!ok || !btnFollowCopyDyEl) return;
+        const copy = getFollowPopoverCopy();
+        btnFollowCopyDyEl.classList.add('is-copied');
+        btnFollowCopyDyEl.textContent = copy.copiedBtn;
+        if (followCopyResetTimer !== null) {
+          window.clearTimeout(followCopyResetTimer);
+        }
+        followCopyResetTimer = window.setTimeout(() => {
+          followCopyResetTimer = null;
+          if (!btnFollowCopyDyEl) return;
+          btnFollowCopyDyEl.classList.remove('is-copied');
+          btnFollowCopyDyEl.textContent = getFollowPopoverCopy().copyBtn;
+        }, 1800);
+      })
+      .catch(() => {});
+  });
+
+  const openFollowUrl = (url: string) => {
+    closeFollowPopover();
+    if (!inTauriMode) {
+      window.open(url, '_blank', 'noopener');
+      return;
+    }
+    void invoke('open_release_page', { url }).catch(() => {});
+  };
+
+  btnFollowOpenGhEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openFollowUrl('https://github.com/qianyiai/KuroCat/');
+  });
+
+  btnFollowOpenDiscEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openFollowUrl('https://github.com/qianyiai/KuroCat/discussions');
+  });
+
+  if (btnHeaderMuteEl && volumePopoverEl) {
+    btnHeaderMuteEl.addEventListener('mouseenter', () => {
+      clearVolumeHoverTimers();
+      if (!volumePopoverOpen) {
+        volumeHoverOpenTimer = window.setTimeout(() => {
+          volumeHoverOpenTimer = null;
+          setVolumePopoverState(true);
+        }, 120);
+      }
+    });
+    btnHeaderMuteEl.addEventListener('mouseleave', () => {
+      if (volumePopoverPinned || volumeSliderDragging) return;
+      clearVolumeHoverTimers();
+      volumeHoverCloseTimer = window.setTimeout(() => {
+        volumeHoverCloseTimer = null;
+        if (!volumePopoverPinned && !volumeSliderDragging) {
+          setVolumePopoverState(false, false);
+        }
+      }, 180);
+    });
+    volumePopoverEl.addEventListener('mouseenter', () => {
+      clearVolumeHoverTimers();
+    });
+    volumePopoverEl.addEventListener('mouseleave', () => {
+      if (volumePopoverPinned || volumeSliderDragging) return;
+      clearVolumeHoverTimers();
+      volumeHoverCloseTimer = window.setTimeout(() => {
+        volumeHoverCloseTimer = null;
+        if (!volumePopoverPinned && !volumeSliderDragging) {
+          setVolumePopoverState(false, false);
+        }
+      }, 180);
+    });
+    btnHeaderMuteEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      clearVolumeHoverTimers();
+      if (volumePopoverOpen && volumePopoverPinned) {
+        setVolumePopoverState(false, false);
+      } else {
+        setVolumePopoverState(true, true);
+      }
+    });
+    let wheelVolumeCommitTimer: number | null = null;
+    const nudgeHeaderVolume = (e: WheelEvent): void => {
+      e.preventDefault();
+      e.stopPropagation();
+      const curPct = Math.round(normalizeVolume(settings.soundVolume) * 100);
+      const basePct = settings.soundMuted ? 0 : curPct;
+      const step = e.deltaY < 0 ? 5 : -5;
+      const nextPct = Math.max(0, Math.min(100, basePct + step));
+      const nextVol = nextPct / 100;
+      const nextMuted = nextPct === 0;
+      settings.soundVolume = nextVol;
+      settings.soundMuted = nextMuted;
+      updateVolumeSliderVisual(nextVol, nextMuted);
+      void invoke('preview_sound_volume', { volume: nextVol, muted: nextMuted }).catch(() => {});
+      if (wheelVolumeCommitTimer !== null) {
+        window.clearTimeout(wheelVolumeCommitTimer);
+      }
+      wheelVolumeCommitTimer = window.setTimeout(() => {
+        wheelVolumeCommitTimer = null;
+        void applySettingsPatch({ soundVolume: nextVol, soundMuted: nextMuted });
+      }, 180);
+    };
+    btnHeaderMuteEl.addEventListener('wheel', nudgeHeaderVolume, { passive: false });
+    volumePopoverEl.addEventListener('wheel', nudgeHeaderVolume, { passive: false });
+  }
+
+  if (headerVolumeSliderEl) {
+    headerVolumeSliderEl.addEventListener('pointerdown', () => {
+      volumeSliderDragging = true;
+      clearVolumeHoverTimers();
+    });
+    headerVolumeSliderEl.addEventListener('input', () => {
+      volumeSliderDragging = true;
+      const nextVol = Math.max(0, Math.min(1, Number(headerVolumeSliderEl.value) / 100));
+      const nextMuted = nextVol <= 0.001;
+      updateVolumeSliderVisual(nextVol, nextMuted);
+      void invoke('preview_sound_volume', { volume: nextVol, muted: nextMuted }).catch(() => {});
+    });
+    const commitHeaderSliderVolume = () => {
+      volumeSliderDragging = false;
+      const nextVol = Math.max(0, Math.min(1, Number(headerVolumeSliderEl.value) / 100));
+      const nextMuted = nextVol <= 0.001;
+      void applySettingsPatch({ soundVolume: nextVol, soundMuted: nextMuted });
+    };
+    const finishSliderDrag = (ev?: PointerEvent) => {
+      if (!volumeSliderDragging) return;
+      volumeSliderDragging = false;
+      if (
+        volumePopoverOpen &&
+        !volumePopoverPinned &&
+        ev &&
+        ev.target instanceof Node &&
+        !volumePopoverEl?.contains(ev.target) &&
+        !btnHeaderMuteEl?.contains(ev.target)
+      ) {
+        clearVolumeHoverTimers();
+        volumeHoverCloseTimer = window.setTimeout(() => {
+          volumeHoverCloseTimer = null;
+          if (!volumePopoverPinned && !volumeSliderDragging) {
+            setVolumePopoverState(false, false);
+          }
+        }, 180);
+      }
+    };
+    headerVolumeSliderEl.addEventListener('change', commitHeaderSliderVolume);
+    headerVolumeSliderEl.addEventListener('pointerup', finishSliderDrag);
+    window.addEventListener('pointerup', finishSliderDrag);
+    window.addEventListener('pointercancel', finishSliderDrag);
+  }
+
+  if (headerVolumeValueEl) {
+    headerVolumeValueEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      volumeSliderDragging = false;
+      const curVol = normalizeVolume(settings.soundVolume);
+      const currentlyMuted = Boolean(settings.soundMuted) || curVol <= 0.001;
+      const nextVol = currentlyMuted ? (curVol <= 0.001 ? 1.0 : curVol) : 1.0;
+      updateVolumeSliderVisual(nextVol, false);
+      void invoke('preview_sound_volume', { volume: nextVol, muted: false }).catch(() => {});
+      void applySettingsPatch({ soundVolume: nextVol, soundMuted: false });
+    });
+  }
 
   if (btnPauseHotkeyEl) {
     btnPauseHotkeyEl.addEventListener('click', (e) => {
@@ -3577,6 +5200,11 @@ async function bootstrap(): Promise<void> {
   }
 
   window.addEventListener('blur', () => {
+    volumeSliderDragging = false;
+    closeFollowPopover();
+    closeVolumePopover();
+    flushCurrentTabScroll();
+    syncVisitDrawerOpenState(false);
     if (recordingPauseHotkey) {
       recordingPauseHotkey = false;
       renderPauseHotkeyUI();
@@ -3602,6 +5230,23 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener('click', (e) => {
+    if (
+      followPopoverOpen &&
+      e.target instanceof Node &&
+      !followPopoverEl?.contains(e.target) &&
+      !btnHeaderFollowEl?.contains(e.target)
+    ) {
+      closeFollowPopover();
+    }
+    if (
+      volumePopoverOpen &&
+      !volumeSliderDragging &&
+      e.target instanceof Node &&
+      !volumePopoverEl?.contains(e.target) &&
+      !btnHeaderMuteEl?.contains(e.target)
+    ) {
+      closeVolumePopover();
+    }
     if (
       recordingPauseHotkey &&
       e.target instanceof Node &&
@@ -3687,15 +5332,25 @@ async function bootstrap(): Promise<void> {
       return;
     }
     const worryInputEl = document.getElementById('companion-worry-input');
+    const activeEl = document.activeElement;
+    const isVisitInputFocused =
+      activeEl instanceof HTMLInputElement && Boolean(activeEl.closest('#visit-card'));
     if (
       e.key === 'Escape' &&
       !e.isComposing &&
       !nameTagComposing &&
-      document.activeElement !== nameTagInputEl &&
-      document.activeElement !== worryInputEl &&
+      activeEl !== nameTagInputEl &&
+      activeEl !== worryInputEl &&
+      !isVisitInputFocused &&
       !isInlineTextInputFocused() &&
       !isSkillTextInputFocused()
     ) {
+      if (followPopoverOpen || volumePopoverOpen) {
+        e.preventDefault();
+        closeFollowPopover();
+        closeVolumePopover();
+        return;
+      }
       closeMenu();
     }
   });
@@ -3896,6 +5551,13 @@ async function bootstrap(): Promise<void> {
     syncFishingUI();
   });
 
+  await listen<TeaserWandSnapshot>('kuro-teaser-wand-state', (ev) => {
+    if (ev.payload) {
+      teaserWandState = ev.payload;
+      syncFishingUI();
+    }
+  });
+
   await listen<{ enabled?: boolean }>('kuro-aquarium-state', (ev) => {
     if (typeof ev.payload?.enabled === 'boolean') {
       aquariumEnabled = ev.payload.enabled;
@@ -3961,7 +5623,59 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  await listen<{ tab?: MenuTabId; drawer?: InteractSectionId | 'visit'; subtab?: 'friends' | 'match' }>(
+    'kuro-menu-navigate',
+    (ev) => {
+      const target = ev.payload;
+      if (!target) return;
+      userTabClickEpoch += 1;
+      if (target.drawer === 'visit' || target.tab === 'visit') {
+        switchTab('visit', true);
+        if (target.subtab === 'friends' || target.subtab === 'match') {
+          visitSubTab = target.subtab;
+          saveLastVisitSubtab(target.subtab);
+        }
+        syncVisitSubtabDom(lastMenuVisitSnap);
+        syncVisitDrawerOpenState(true);
+        void sendVisitMenuCmd({ action: 'request-state' });
+        return;
+      }
+      if (target.tab) {
+        switchTab(target.tab, true);
+      }
+      if (target.drawer && target.drawer in interactCollapsed) {
+        const drawerKey = target.drawer as InteractSectionId;
+        interactCollapsed[drawerKey] = false;
+        if (
+          drawerKey === 'fishing' ||
+          drawerKey === 'treat' ||
+          drawerKey === 'piano' ||
+          drawerKey === 'companionMode'
+        ) {
+          if (drawerKey !== 'fishing') interactCollapsed.fishing = true;
+          if (drawerKey !== 'treat') interactCollapsed.treat = true;
+          if (drawerKey !== 'piano') interactCollapsed.piano = true;
+          if (drawerKey !== 'companionMode') interactCollapsed.companionMode = true;
+        }
+        saveInteractCollapsed(interactCollapsed);
+        syncInteractCollapseUI();
+        const openedCard = document.querySelector<HTMLElement>(`[data-collapse-card="${drawerKey}"]`);
+        if (openedCard) {
+          requestAnimationFrame(() => {
+            openedCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          });
+        }
+      }
+      if (activeTab === 'visit') {
+        void sendVisitMenuCmd({ action: 'request-state' });
+      }
+    },
+  );
+
   await listen('kuro-menu-opened', async () => {
+    volumeSliderDragging = false;
+    closeFollowPopover();
+    closeVolumePopover();
     const openEpoch = userTabClickEpoch;
     try {
       const [
@@ -3975,6 +5689,7 @@ async function bootstrap(): Promise<void> {
         latestRuntime,
         latestDisplays,
         latestFishing,
+        latestTeaserWand,
       ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
@@ -3988,6 +5703,7 @@ async function bootstrap(): Promise<void> {
           () => displaySelectorState,
         ),
         invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+        invoke<TeaserWandSnapshot | null>('get_teaser_wand_state').catch(() => null),
       ]);
       settings = latestSettings;
       knittingState = loadKnittingPersisted();
@@ -3999,9 +5715,13 @@ async function bootstrap(): Promise<void> {
       if (latestFishing) {
         applyFishingSnapshot(latestFishing);
       }
+      if (latestTeaserWand) {
+        teaserWandState = latestTeaserWand;
+      }
       // Preserve user's last active tab when reopening the menu (never force back to Appearance).
       if (userTabClickEpoch === openEpoch) {
-        switchTab(shouldStayOnInteractTab() ? 'interact' : activeTab, false);
+        const preferredSkillTab = getPreferredSkillWorkflowTab();
+        switchTab(preferredSkillTab ?? (shouldStayOnInteractTab() ? 'interact' : activeTab), false);
       }
       recordingPauseHotkey = false;
       recordingHudHotkey = false;
@@ -4010,6 +5730,7 @@ async function bootstrap(): Promise<void> {
         window.clearTimeout(nameTagDebounceTimer);
         nameTagDebounceTimer = null;
       }
+      void refreshMenuChatHistory(viewingChatFriendUid, false);
       if (hkStatus === 'active' || hkStatus === 'conflict' || hkStatus === 'disabled') {
         pauseHotkeyStatus = hkStatus;
       }
@@ -4031,9 +5752,1399 @@ async function bootstrap(): Promise<void> {
       }
       syncUI();
       renderFooterUpdateState();
-      if (tabBodyEl) tabBodyEl.scrollTop = 0;
+      if (activeTab === 'visit') {
+        if (!document.hidden) {
+          syncVisitDrawerOpenState(true);
+        }
+        void sendVisitMenuCmd({ action: 'request-state' });
+      }
+      restoreCurrentTabScroll();
     } catch {}
   });
+}
+
+const visitBridgeChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('kurocat-visit-bridge') : null;
+
+async function sendVisitMenuCmd(cmd: VisitMenuCommand): Promise<void> {
+  if (inTauriMode) {
+    try {
+      await emit(VISIT_EVENT_CMD, cmd);
+      return;
+    } catch {
+      // fallback below
+    }
+  }
+  visitBridgeChannel?.postMessage({ type: 'cmd', payload: cmd });
+}
+
+let visitWasWaitingOutgoing = false;
+let visitWasMatching = false;
+let lastMenuVisitSnap: VisitPublicSnapshot | null = null;
+let expandedFriendUid: string | null = null;
+let editingFriendUid: string | null = null;
+let confirmDeleteFriendUid: string | null = null;
+let confirmDeleteFriendTimer: number | null = null;
+let viewingChatFriendUid: string | null = null;
+let viewingChatFriendName = '';
+let viewingChatRecords: VisitChatRecord[] = [];
+let menuChatHistoryEnabled = true;
+let menuChatPeerCounts: Record<string, number> = {};
+let menuChatClearConfirmUntil = 0;
+let menuChatClearConfirmTimer: number | null = null;
+let menuChatLoadSeq = 0;
+let visitFriendSearchQuery = '';
+let selectedMenuMatchVibe: VisitMatchVibe = loadLastVisitMatchVibe();
+let visitSubTab: VisitMenuSubTab = loadLastVisitSubtab() ?? 'friends';
+let lastMatchVibeGridSignature = '';
+let lastMatchOnlineBadgeKey = '';
+
+interface MenuMatchVibeOption {
+  vibe: VisitMatchVibe;
+  emoji: string;
+  pillLabel: string;
+  ctaLabel: string;
+  fullLabel: string;
+}
+
+function formatCompactMatchCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  if (count < 1000) return String(Math.floor(count));
+  if (count < 10000) return `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `${(count / 10000).toFixed(1).replace(/\.0$/, '')}w`;
+}
+
+function getMenuMatchVibeOptions(): MenuMatchVibeOption[] {
+  const list: MenuMatchVibeOption[] = [
+    {
+      vibe: 'chill',
+      emoji: '🐾',
+      pillLabel: '挂机陪坐',
+      ctaLabel: '挂机陪坐',
+      fullLabel: '挂机陪坐（安静打字/摸鱼）',
+    },
+    {
+      vibe: 'fishing',
+      emoji: '🎣',
+      pillLabel: '钓鱼',
+      ctaLabel: '双猫钓鱼',
+      fullLabel: '双猫钓鱼',
+    },
+    {
+      vibe: 'cafe',
+      emoji: '☕',
+      pillLabel: '咖啡厅',
+      ctaLabel: '双猫咖啡厅',
+      fullLabel: '双猫咖啡厅',
+    },
+    {
+      vibe: 'piano',
+      emoji: '🎹',
+      pillLabel: '4K 音游',
+      ctaLabel: '4K 音游',
+      fullLabel: '双猫 4K 音游',
+    },
+  ];
+  const pickCoopSkillEmoji = (id: string): string => {
+    const low = id.toLowerCase();
+    if (low.includes('gomoku') || low.includes('gobang') || low.includes('reversi') || low.includes('othello')) return '⚫';
+    if (low.includes('chess') || low.includes('xiangqi')) return '♟️';
+    if (low.includes('mahjong')) return '🀄';
+    if (low.includes('poker') || low.includes('card') || low.includes('guandan')) return '🃏';
+    if (low.includes('draw') || low.includes('paint') || low.includes('canvas')) return '🎨';
+    if (low.includes('tetris') || low.includes('puzzle') || low.includes('block') || low.includes('2048')) return '🧩';
+    if (low.includes('rhythm') || low.includes('music') || low.includes('drum')) return '🎵';
+    if (low.includes('pong') || low.includes('tennis') || low.includes('hockey')) return '🏓';
+    if (low.includes('tank') || low.includes('battle') || low.includes('duel')) return '⚔️';
+    return '🎮';
+  };
+  for (const skill of getEnabledPublicCoopSkills()) {
+    list.push({
+      vibe: `plugin:${skill.id}`,
+      emoji: pickCoopSkillEmoji(skill.id),
+      pillLabel: skill.name,
+      ctaLabel: skill.name,
+      fullLabel: skill.name,
+    });
+  }
+  return list;
+}
+
+function resolveMenuMatchVibeOption(vibe: VisitMatchVibe): MenuMatchVibeOption {
+  if (vibe === 'any') {
+    return {
+      vibe: 'any',
+      emoji: '🎲',
+      pillLabel: '随机匹配',
+      ctaLabel: '随机匹配',
+      fullLabel: '全池随机秒配',
+    };
+  }
+  const options = getMenuMatchVibeOptions();
+  const hit = options.find((o) => o.vibe === vibe);
+  if (hit) return hit;
+  if (vibe.startsWith('plugin:')) {
+    const pid = vibe.slice('plugin:'.length);
+    return {
+      vibe,
+      emoji: pid.includes('gomoku') ? '⚫' : '🎮',
+      pillLabel: pid,
+      ctaLabel: pid,
+      fullLabel: pid,
+    };
+  }
+  return {
+    vibe: 'any',
+    emoji: '🎲',
+    pillLabel: '随机匹配',
+    ctaLabel: '随机匹配',
+    fullLabel: '全池随机秒配',
+  };
+}
+
+function getMenuMatchVibeCounts(
+  vibe: VisitMatchVibe,
+  snap: VisitPublicSnapshot | null,
+): { playing: number; waiting: number; rooms: number } {
+  const stats = snap?.matchLobbyStats;
+  if (!stats) return { playing: 0, waiting: 0, rooms: 0 };
+  if (vibe === 'any' || vibe === 'chill') {
+    const pluginsSum = Object.values(stats.playing.plugins || {}).reduce(
+      (acc, n) => acc + (Number.isFinite(n) && n > 0 ? n : 0),
+      0,
+    );
+    const gamesSum =
+      (stats.playing.fishing || 0) +
+      (stats.playing.cafe || 0) +
+      (stats.playing.piano || 0) +
+      pluginsSum;
+    return {
+      playing: Math.max(0, (stats.playing.any || 0) - gamesSum),
+      waiting: stats.waiting.any || 0,
+      rooms: 0,
+    };
+  }
+  if (vibe === 'fishing') {
+    const pl = stats.playing.fishing || 0;
+    return { playing: pl, waiting: stats.waiting.fishing || 0, rooms: Math.floor(pl / 2) };
+  }
+  if (vibe === 'cafe') {
+    const pl = stats.playing.cafe || 0;
+    return { playing: pl, waiting: stats.waiting.cafe || 0, rooms: Math.floor(pl / 2) };
+  }
+  if (vibe === 'piano') {
+    const pl = stats.playing.piano || 0;
+    return { playing: pl, waiting: stats.waiting.piano || 0, rooms: Math.floor(pl / 2) };
+  }
+  if (vibe.startsWith('plugin:')) {
+    const pid = vibe.slice('plugin:'.length);
+    const pl = stats.playing.plugins[pid] || 0;
+    const rm = stats.pluginRooms?.[pid] || Math.floor(pl / 2);
+    return {
+      playing: pl,
+      waiting: stats.waiting.plugins[pid] || 0,
+      rooms: rm,
+    };
+  }
+  return { playing: 0, waiting: 0, rooms: 0 };
+}
+
+function syncMatchToggleButtonAndHint(snap: VisitPublicSnapshot | null): void {
+  const matchToggleBtn = document.getElementById('btn-visit-match-toggle') as HTMLButtonElement | null;
+  const hintEl = document.getElementById('visit-match-vibe-hint');
+  const isMatching = Boolean(snap?.matching);
+  const cur = resolveMenuMatchVibeOption(selectedMenuMatchVibe);
+
+  if (matchToggleBtn) {
+    if (isMatching) {
+      matchToggleBtn.textContent =
+        selectedMenuMatchVibe === 'any'
+          ? '⏳ 匹配中… 点此取消'
+          : `⏳ 匹配「${cur.pillLabel}」中… 点此取消`;
+    } else {
+      matchToggleBtn.textContent =
+        selectedMenuMatchVibe === 'any'
+          ? '🎲 随机匹配'
+          : `${cur.emoji} 匹配 · ${cur.ctaLabel}`;
+    }
+    matchToggleBtn.classList.toggle('is-waiting', isMatching);
+  }
+
+  if (hintEl) {
+    if (isMatching) {
+      hintEl.textContent =
+        selectedMenuMatchVibe === 'any'
+          ? '正在全池寻找有缘猫友，匹配成功立刻见面…'
+          : `优先匹配同选「${cur.pillLabel}」玩家，无同选自动全池偶遇…`;
+    } else if (selectedMenuMatchVibe === 'any') {
+      hintEl.textContent = '直接点上方全池秒配 · 或点选下方指定玩法';
+    } else if (selectedMenuMatchVibe === 'chill') {
+      hintEl.textContent = '优先配同样安静挂机陪坐的猫友 · 再点一次取消';
+    } else if (selectedMenuMatchVibe.startsWith('plugin:')) {
+      hintEl.textContent = '优先同选直开 · 再点一次取消回到随机';
+    } else {
+      hintEl.textContent = `优先同选「${cur.pillLabel}」直开 · 再点一次取消`;
+    }
+  }
+}
+
+function renderMenuMatchVibeGrid(snap: VisitPublicSnapshot | null): void {
+  const gridEl = document.getElementById('visit-match-vibe-grid');
+  const onlineBadgeEl = document.getElementById('visit-match-online-badge');
+  const options = getMenuMatchVibeOptions();
+  const isMatching = Boolean(snap?.matching);
+
+  if (
+    !isMatching &&
+    selectedMenuMatchVibe !== 'any' &&
+    hasLoadedInlineSkills() &&
+    !options.some((o) => o.vibe === selectedMenuMatchVibe)
+  ) {
+    selectedMenuMatchVibe = 'any';
+    saveLastVisitMatchVibe('any');
+  }
+
+  if (onlineBadgeEl) {
+    const totalPlaying = snap?.matchLobbyStats?.playing.any ?? 0;
+    const badgeKey = totalPlaying > 0 ? String(totalPlaying) : '';
+    if (badgeKey !== lastMatchOnlineBadgeKey) {
+      lastMatchOnlineBadgeKey = badgeKey;
+      if (totalPlaying > 0) {
+        onlineBadgeEl.classList.remove('hidden');
+        onlineBadgeEl.textContent = '';
+        const dot = document.createElement('span');
+        dot.className = 'visit-match-live-dot';
+        const numEl = document.createElement('span');
+        numEl.className = 'visit-match-online-num';
+        numEl.textContent = formatCompactMatchCount(totalPlaying);
+        const unitEl = document.createElement('span');
+        unitEl.className = 'visit-match-online-unit';
+        unitEl.textContent = '猫正在联机';
+        onlineBadgeEl.append(dot, numEl, unitEl);
+      } else {
+        onlineBadgeEl.classList.add('hidden');
+        onlineBadgeEl.textContent = '';
+      }
+    }
+  }
+
+  setCoopSkillLiveRooms(snap?.matchLobbyStats?.pluginRooms);
+
+  if (gridEl) {
+    const sig =
+      `${selectedMenuMatchVibe}|m:${isMatching ? 1 : 0}|` +
+      options
+        .map((o) => {
+          const c = getMenuMatchVibeCounts(o.vibe, snap);
+          return `${o.vibe}:${o.pillLabel}:${c.playing}:${c.rooms}`;
+        })
+        .join(',');
+
+    if (sig !== lastMatchVibeGridSignature) {
+      lastMatchVibeGridSignature = sig;
+      gridEl.textContent = '';
+      for (const opt of options) {
+        const isActive = opt.vibe === selectedMenuMatchVibe;
+        const { playing, rooms } = getMenuMatchVibeCounts(opt.vibe, snap);
+        const isPluginVibe = opt.vibe.startsWith('plugin:');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'visit-vibe-pill';
+        if (isActive) btn.classList.add('active');
+        if (isMatching && !isActive) btn.classList.add('is-locked');
+        btn.dataset.action = 'visit-pick-vibe';
+        btn.dataset.vibe = opt.vibe;
+        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+
+        if (isMatching && !isActive) {
+          btn.title = '正在匹配中，点上方取消后再切换玩法';
+        } else if (isPluginVibe && rooms > 0) {
+          btn.title = `${opt.fullLabel} · 当前 ${rooms} 房热玩中${playing > 0 ? `（${playing} 猫）` : ''}`;
+        } else if (playing > 0) {
+          btn.title =
+            opt.vibe === 'chill'
+              ? `${opt.fullLabel} · 当前 ${playing} 猫正在桌面陪坐`
+              : `${opt.fullLabel} · 当前 ${playing} 猫正在同玩${rooms > 0 ? `（${rooms} 房）` : ''}`;
+        } else {
+          btn.title = opt.fullLabel;
+        }
+
+        const main = document.createElement('span');
+        main.className = 'visit-vibe-pill-main';
+        const emojiEl = document.createElement('span');
+        emojiEl.className = 'visit-vibe-pill-emoji';
+        emojiEl.textContent = opt.emoji;
+        const labelEl = document.createElement('span');
+        labelEl.className = 'visit-vibe-pill-label';
+        labelEl.textContent = opt.pillLabel;
+        main.append(emojiEl, labelEl);
+        btn.appendChild(main);
+
+        if (isPluginVibe && rooms > 0) {
+          const badge = document.createElement('span');
+          badge.className = 'visit-vibe-badge is-playing';
+          const num = document.createElement('span');
+          num.className = 'visit-vibe-badge-num';
+          num.textContent = formatCompactMatchCount(rooms);
+          const unit = document.createElement('span');
+          unit.className = 'visit-vibe-badge-unit';
+          unit.textContent = '房';
+          badge.append(num, unit);
+          btn.appendChild(badge);
+        } else if (playing > 0) {
+          const badge = document.createElement('span');
+          badge.className = 'visit-vibe-badge is-playing';
+          const num = document.createElement('span');
+          num.className = 'visit-vibe-badge-num';
+          num.textContent = formatCompactMatchCount(playing);
+          const unit = document.createElement('span');
+          unit.className = 'visit-vibe-badge-unit';
+          unit.textContent = '猫';
+          badge.append(num, unit);
+          btn.appendChild(badge);
+        }
+
+        gridEl.appendChild(btn);
+      }
+    }
+  }
+
+  syncMatchToggleButtonAndHint(snap);
+}
+
+function isVisitMatchScopeHeader(snap: VisitPublicSnapshot | null): boolean {
+  const hasGuest = Boolean(snap && (snap.phase === 'visiting' || snap.phase === 'peeking'));
+  return !hasGuest && visitSubTab === 'match';
+}
+
+function syncDoorCycleBtn(policy: VisitDoorPolicy): void {
+  const labelEl = document.getElementById('visit-door-label');
+  const btn = document.getElementById('btn-visit-door-cycle') as HTMLButtonElement | null;
+  if (labelEl) {
+    labelEl.textContent = '🚪 敲门权限';
+  }
+  if (!btn) return;
+  const cleanPolicy = normalizeVisitDoorPolicy(policy);
+  delete btn.dataset.mode;
+  btn.disabled = false;
+  btn.removeAttribute('aria-disabled');
+  btn.tabIndex = 0;
+  btn.dataset.policy = cleanPolicy;
+  if (cleanPolicy === 'all') {
+    btn.textContent = '🔓 所有人 ▾';
+    btn.title = '敲门权限：任何知道 UID 的人都可敲门（点击切换 勿扰 / 仅好友）';
+  } else if (cleanPolicy === 'dnd') {
+    btn.textContent = '🌙 勿扰 ▾';
+    btn.title = '敲门权限：勿扰模式，拒收全部敲门（点击切换 仅好友 / 所有人）';
+  } else {
+    btn.textContent = '⭐ 仅好友 ▾';
+    btn.title = '敲门权限：仅好友可敲门（默认，点击切换 所有人 / 勿扰）';
+  }
+}
+
+function syncVisitTopRow(snap: VisitPublicSnapshot | null): void {
+  const visitCardEl = document.getElementById('visit-card');
+  if (isVisitMatchScopeHeader(snap)) {
+    visitCardEl?.classList.remove('is-visit-dnd');
+    const labelEl = document.getElementById('visit-door-label');
+    const btn = document.getElementById('btn-visit-door-cycle') as HTMLButtonElement | null;
+    if (labelEl) {
+      labelEl.textContent = '🌐 匹配范围';
+    }
+    if (btn) {
+      btn.dataset.mode = 'match-scope';
+      btn.removeAttribute('data-policy');
+      btn.disabled = false;
+      btn.setAttribute('aria-disabled', 'true');
+      btn.tabIndex = -1;
+      btn.textContent = '🔓 所有玩家';
+      btn.title = '盲盒随机匹配面向所有在线玩家，不影响你的 UID 敲门防骚扰权限';
+    }
+    return;
+  }
+  const curDoorPolicy: VisitDoorPolicy = normalizeVisitDoorPolicy(
+    snap?.doorPolicy ?? getSavedVisitDoorPolicy(),
+  );
+  syncDoorCycleBtn(curDoorPolicy);
+  const isDndIdle =
+    curDoorPolicy === 'dnd' &&
+    (!snap || (snap.phase === 'idle' && !snap.outgoingKnock && !snap.matching));
+  visitCardEl?.classList.toggle('is-visit-dnd', isDndIdle);
+}
+
+function syncVisitSubtabDom(snap: VisitPublicSnapshot | null): void {
+  const subtabsBar = document.getElementById('visit-subtabs');
+  const friendsBtn = document.getElementById('btn-visit-subtab-friends');
+  const matchBtn = document.getElementById('btn-visit-subtab-match');
+  const paneFriends = document.getElementById('visit-pane-friends');
+  const paneMatch = document.getElementById('visit-pane-match');
+  const friendsCount = (snap?.savedFriends ?? getSavedFriends()).length;
+  const reqCount = snap?.incomingFriendRequests?.length ?? 0;
+  const hasGuest = Boolean(snap && (snap.phase === 'visiting' || snap.phase === 'peeking'));
+  const isMatching = Boolean(snap?.matching);
+
+  if (friendsBtn) {
+    friendsBtn.textContent =
+      reqCount > 0
+        ? `👥 好友 ·${reqCount}新`
+        : friendsCount > 0
+          ? `👥 好友 ${friendsCount}`
+          : '👥 好友';
+    friendsBtn.classList.toggle('active', visitSubTab === 'friends');
+    friendsBtn.classList.toggle('has-req', reqCount > 0);
+  }
+  if (matchBtn) {
+    matchBtn.textContent = isMatching ? '🎲 匹配中…' : '🎲 盲盒';
+    matchBtn.classList.toggle('active', visitSubTab === 'match');
+    matchBtn.classList.toggle('is-matching', isMatching);
+  }
+
+  subtabsBar?.classList.toggle('hidden', hasGuest);
+  // Keep Friends list visible even during active visiting so users can see online friends, accept requests, or switch peers!
+  paneFriends?.classList.toggle('hidden', !hasGuest && visitSubTab !== 'friends');
+  paneMatch?.classList.toggle('hidden', hasGuest || visitSubTab !== 'match');
+  syncVisitTopRow(snap);
+  syncMatchStatsPolling(!hasGuest && visitSubTab === 'match');
+}
+
+function renderMenuIncomingFriendRequests(snap: VisitPublicSnapshot): void {
+  const box = document.getElementById('visit-friend-reqs-box');
+  const titleEl = document.getElementById('visit-friend-reqs-title');
+  const listEl = document.getElementById('visit-friend-reqs-list');
+  if (!box || !listEl) return;
+
+  const reqs: VisitIncomingFriendRequest[] = snap.incomingFriendRequests ?? [];
+  if (reqs.length === 0) {
+    box.classList.add('hidden');
+    listEl.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  if (titleEl) {
+    titleEl.textContent = `📩 新好友申请 (${reqs.length})`;
+  }
+  listEl.innerHTML = '';
+  for (const r of reqs) {
+    const item = document.createElement('div');
+    item.className = 'visit-friend-req-card';
+
+    const info = document.createElement('div');
+    info.className = 'visit-friend-req-info';
+    const top = document.createElement('div');
+    top.className = 'visit-friend-req-who';
+    top.textContent = `${r.fromNick} (${r.fromUid})`;
+    info.appendChild(top);
+    if (r.note) {
+      const noteEl = document.createElement('div');
+      noteEl.className = 'visit-friend-req-note';
+      noteEl.textContent = `「${r.note}」`;
+      info.appendChild(noteEl);
+    }
+
+    const btns = document.createElement('div');
+    btns.className = 'visit-friend-req-btns';
+    const yesBtn = document.createElement('button');
+    yesBtn.type = 'button';
+    yesBtn.className = 'visit-mini-btn primary';
+    yesBtn.textContent = '同意';
+    yesBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void sendVisitMenuCmd({ action: 'reply-uid-friend-req', reqId: r.reqId, fromUid: r.fromUid, accept: true });
+      showMenuVisitBanner(`🎉 已同意「${r.fromNick}」的好友申请！`, 'ok', false);
+    });
+    const noBtn = document.createElement('button');
+    noBtn.type = 'button';
+    noBtn.className = 'visit-mini-btn';
+    noBtn.textContent = '拒绝';
+    noBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void sendVisitMenuCmd({ action: 'reply-uid-friend-req', reqId: r.reqId, fromUid: r.fromUid, accept: false });
+      showMenuVisitBanner(`已拒绝 ${r.fromNick} 的好友申请`, 'info', false);
+    });
+    btns.append(yesBtn, noBtn);
+    item.append(info, btns);
+    listEl.appendChild(item);
+  }
+}
+
+function resetMenuChatClearConfirm(): void {
+  menuChatClearConfirmUntil = 0;
+  if (menuChatClearConfirmTimer !== null) {
+    window.clearTimeout(menuChatClearConfirmTimer);
+    menuChatClearConfirmTimer = null;
+  }
+  const clearBtn = document.getElementById('btn-vfcp-clear') as HTMLButtonElement | null;
+  if (clearBtn) {
+    clearBtn.classList.remove('is-confirm');
+    clearBtn.textContent = '🗑️';
+  }
+}
+
+function closeMenuFriendChatViewer(): void {
+  viewingChatFriendUid = null;
+  viewingChatFriendName = '';
+  viewingChatRecords = [];
+  resetMenuChatClearConfirm();
+  renderMenuFriendChatPanel(false);
+  if (lastMenuVisitSnap) renderMenuSavedFriendsList(lastMenuVisitSnap);
+}
+
+async function refreshMenuChatHistory(peerUid?: string | null, scrollToBottom = false): Promise<void> {
+  const targetUid = peerUid ?? viewingChatFriendUid;
+  const seq = ++menuChatLoadSeq;
+  const res = await listVisitChatHistory(targetUid);
+  if (seq !== menuChatLoadSeq) return;
+  menuChatHistoryEnabled = res.enabled;
+  menuChatPeerCounts = res.peerCounts;
+  if (targetUid && viewingChatFriendUid === targetUid) {
+    viewingChatRecords = res.records;
+  } else if (!viewingChatFriendUid) {
+    viewingChatRecords = [];
+  }
+  renderMenuFriendChatPanel(scrollToBottom);
+  if (lastMenuVisitSnap) renderMenuSavedFriendsList(lastMenuVisitSnap);
+}
+
+function renderMenuFriendChatPanel(scrollToBottom = false): void {
+  const panel = document.getElementById('visit-friend-chat-panel');
+  const titleEl = document.getElementById('vfcp-title');
+  const privacyEl = document.getElementById('vfcp-privacy');
+  const toggleBtn = document.getElementById('btn-vfcp-save-toggle') as HTMLButtonElement | null;
+  const clearBtn = document.getElementById('btn-vfcp-clear') as HTMLButtonElement | null;
+  const listEl = document.getElementById('vfcp-list');
+  if (!panel || !listEl) return;
+
+  if (!viewingChatFriendUid) {
+    panel.classList.add('hidden');
+    listEl.innerHTML = '';
+    return;
+  }
+  panel.classList.remove('hidden');
+
+  const count = viewingChatRecords.length;
+  if (titleEl) {
+    titleEl.textContent =
+      count > 0
+        ? `💬 ${viewingChatFriendName || viewingChatFriendUid} · ${count}条`
+        : `💬 ${viewingChatFriendName || viewingChatFriendUid}`;
+  }
+  if (privacyEl) {
+    privacyEl.textContent = menuChatHistoryEnabled
+      ? '🔒 仅存本机 · 服务端不留存（保留30天）'
+      : '🫥 阅后即焚已开启 · 新消息不写本机';
+    privacyEl.classList.toggle('is-off', !menuChatHistoryEnabled);
+  }
+  if (toggleBtn) {
+    toggleBtn.textContent = menuChatHistoryEnabled ? '💾' : '🫥';
+    toggleBtn.classList.toggle('is-off', !menuChatHistoryEnabled);
+    toggleBtn.title = menuChatHistoryEnabled
+      ? '本机留存已开启（服务端从不存储）；点击切换为阅后即焚'
+      : '当前为阅后即焚（新消息不写硬盘）；点击恢复本机留存';
+  }
+  if (clearBtn) {
+    clearBtn.disabled = count === 0;
+  }
+
+  listEl.innerHTML = '';
+  if (count === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'vfcp-empty';
+    empty.textContent = '暂无与该好友的本机聊天记录\n下次串门发气泡或贴小纸条后会自动留在这里';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const nowMs = Date.now();
+  const frag = document.createDocumentFragment();
+  for (const rec of viewingChatRecords) {
+    const row = document.createElement('div');
+    row.className = `vfcp-msg-row ${rec.dir === 'self' ? 'is-self' : 'is-peer'}${rec.kind === 'note' ? ' is-note' : ''}`;
+
+    const bubble = document.createElement('button');
+    bubble.type = 'button';
+    bubble.className = 'vfcp-msg-bubble';
+    bubble.title = '点击复制此消息';
+    const prefix = rec.kind === 'note' ? `${rec.gift || '📝'} ` : '';
+    bubble.textContent = `${prefix}${rec.text}`;
+
+    const meta = document.createElement('span');
+    meta.className = 'vfcp-msg-meta';
+    const who = rec.dir === 'self' ? '我' : (rec.senderNick || viewingChatFriendName || viewingChatFriendUid);
+    const timeStr = formatVisitChatTime(rec.ts, nowMs);
+    meta.textContent = timeStr ? `${who} · ${timeStr}` : who;
+
+    bubble.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void copyTextToClipboard(rec.text).then((ok) => {
+        if (!ok) return;
+        bubble.classList.add('is-copied');
+        const prevMeta = meta.textContent;
+        meta.textContent = '✓ 已复制';
+        window.setTimeout(() => {
+          bubble.classList.remove('is-copied');
+          meta.textContent = prevMeta;
+        }, 900);
+      });
+    });
+
+    row.append(bubble, meta);
+    frag.appendChild(row);
+  }
+  listEl.appendChild(frag);
+  if (scrollToBottom) {
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+}
+
+function renderMenuSavedFriendsList(snap: VisitPublicSnapshot): void {
+  const sec = document.getElementById('visit-friends-section');
+  const emptyEl = document.getElementById('visit-empty-friends');
+  const titleEl = document.getElementById('visit-friends-title');
+  const searchEl = document.getElementById('visit-friend-search-input') as HTMLInputElement | null;
+  const listEl = document.getElementById('visit-friends-list');
+  if (!sec || !listEl) return;
+
+  const friends: SavedFriendEntry[] = snap.savedFriends ?? getSavedFriends();
+  if (friends.length === 0) {
+    sec.classList.add('hidden');
+    emptyEl?.classList.remove('hidden');
+    return;
+  }
+  sec.classList.remove('hidden');
+  emptyEl?.classList.add('hidden');
+
+  if (searchEl) {
+    const showSearch = friends.length >= 6 || visitFriendSearchQuery.trim().length > 0;
+    searchEl.classList.toggle('hidden', !showSearch);
+  }
+
+  const isDndDisconnected =
+    normalizeVisitDoorPolicy(snap.doorPolicy ?? getSavedVisitDoorPolicy()) === 'dnd' &&
+    snap.phase === 'idle' &&
+    !snap.outgoingKnock &&
+    !snap.matching;
+
+  if (titleEl) {
+    const onlineCnt = isDndDisconnected ? 0 : friends.filter((f) => f.online).length;
+    titleEl.textContent =
+      onlineCnt > 0
+        ? `⭐ 我的好友 (${onlineCnt} 在线 / 共 ${friends.length} 位)`
+        : `⭐ 我的好友 (共 ${friends.length} 位)`;
+  }
+
+  const q = visitFriendSearchQuery.trim().toLowerCase();
+  const filtered = q
+    ? friends.filter(
+        (f) =>
+          (f.remark || '').toLowerCase().includes(q) ||
+          (f.lastNick || '').toLowerCase().includes(q) ||
+          f.uid.toLowerCase().includes(q),
+      )
+    : friends;
+
+  listEl.innerHTML = '';
+  for (const f of filtered) {
+    const isExpanded = expandedFriendUid === f.uid;
+    const isEditing = editingFriendUid === f.uid;
+    const isConfirmingDel = confirmDeleteFriendUid === f.uid;
+    const isKnockingThisFriend = Boolean(snap.phase === 'idle' && snap.outgoingKnock?.targetUid === f.uid);
+    const displayName = f.remark || f.lastNick || f.uid;
+
+    const card = document.createElement('div');
+    card.className = `visit-friend-item${isExpanded ? ' is-expanded' : ''}${isKnockingThisFriend ? ' is-knocking' : ''}`;
+    card.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (expandedFriendUid === f.uid) {
+        expandedFriendUid = null;
+        editingFriendUid = null;
+        confirmDeleteFriendUid = null;
+      } else {
+        expandedFriendUid = f.uid;
+        editingFriendUid = null;
+        confirmDeleteFriendUid = null;
+      }
+      renderMenuSavedFriendsList(snap);
+    });
+
+    const mainRow = document.createElement('div');
+    mainRow.className = 'visit-friend-main';
+
+    const isFriendOnline = !isDndDisconnected && Boolean(f.online);
+    const dot = document.createElement('span');
+    dot.className = `visit-friend-dot${isFriendOnline ? ' online' : ''}`;
+    dot.title = isFriendOnline ? '在线' : '离线';
+    mainRow.appendChild(dot);
+
+    const meta = document.createElement('div');
+    meta.className = 'visit-friend-meta';
+    const remarkEl = document.createElement('span');
+    remarkEl.className = 'visit-friend-remark';
+    remarkEl.textContent = displayName;
+    const subEl = document.createElement('span');
+    subEl.className = 'visit-friend-uid';
+    subEl.textContent = f.lastNick && f.lastNick !== f.remark ? `${f.lastNick} · ${f.uid}` : f.uid;
+    meta.append(remarkEl, subEl);
+    mainRow.appendChild(meta);
+
+    const acts = document.createElement('div');
+    acts.className = 'visit-friend-actions';
+
+    const isCurrentPeer = Boolean(snap.phase === 'visiting' && snap.room?.peer.uid === f.uid);
+    const knockBtn = document.createElement('button');
+    knockBtn.type = 'button';
+    if (isCurrentPeer) {
+      knockBtn.className = 'vf-btn knock';
+      knockBtn.textContent = '🐾 串门中';
+      knockBtn.disabled = true;
+      knockBtn.title = `正在和 ${displayName} 桌面串门中`;
+    } else if (isKnockingThisFriend) {
+      knockBtn.className = 'vf-btn cancel-knock';
+      knockBtn.dataset.action = 'visit-cancel-knock';
+      knockBtn.textContent = '✕ 取消';
+      knockBtn.title = `取消敲 ${displayName} 的门`;
+    } else {
+      knockBtn.className = 'vf-btn knock';
+      knockBtn.textContent = '🚪 敲门';
+      knockBtn.title = `给 ${displayName} 敲门`;
+      knockBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const uidInp = document.getElementById('visit-target-uid-input') as HTMLInputElement | null;
+        if (uidInp) uidInp.value = f.uid;
+        startOptimisticMenuKnock(f.uid, displayName);
+        void sendVisitMenuCmd({ action: 'knock', targetUid: f.uid, mode: 'desk' });
+      });
+    }
+
+    const chatCount = menuChatPeerCounts[f.uid] ?? 0;
+    const isViewingChat = viewingChatFriendUid === f.uid;
+    const chatBtn = document.createElement('button');
+    chatBtn.type = 'button';
+    chatBtn.className = `vf-btn chat${isViewingChat ? ' active' : ''}${chatCount > 0 ? ' has-history' : ''}`;
+    chatBtn.textContent = '💬';
+    chatBtn.title =
+      chatCount > 0
+        ? `查看与 ${displayName} 的本机聊天记录（共 ${chatCount} 条，离线可看）`
+        : `查看与 ${displayName} 的本机聊天记录（离线可看，仅存本机）`;
+    chatBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (viewingChatFriendUid === f.uid) {
+        closeMenuFriendChatViewer();
+        return;
+      }
+      viewingChatFriendUid = f.uid;
+      viewingChatFriendName = displayName;
+      resetMenuChatClearConfirm();
+      renderMenuSavedFriendsList(snap);
+      void refreshMenuChatHistory(f.uid, true).then(() => {
+        const panelEl = document.getElementById('visit-friend-chat-panel');
+        panelEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      });
+    });
+
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = `vf-btn more${isExpanded ? ' active' : ''}`;
+    moreBtn.textContent = '⋯';
+    moreBtn.title = '更多（改备注 / 复制 UID / 删除好友）';
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (expandedFriendUid === f.uid) {
+        expandedFriendUid = null;
+        editingFriendUid = null;
+        confirmDeleteFriendUid = null;
+      } else {
+        expandedFriendUid = f.uid;
+        editingFriendUid = null;
+        confirmDeleteFriendUid = null;
+      }
+      renderMenuSavedFriendsList(snap);
+    });
+
+    acts.append(knockBtn, chatBtn, moreBtn);
+    mainRow.appendChild(acts);
+    card.appendChild(mainRow);
+
+    if (isExpanded) {
+      if (isEditing) {
+        const editRow = document.createElement('div');
+        editRow.className = 'visit-friend-drawer';
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.maxLength = 16;
+        inp.className = 'visit-friend-edit-input';
+        inp.value = f.remark === f.uid ? '' : f.remark;
+        inp.placeholder = '输入新备注名…';
+        const commit = () => {
+          const nextRemark = inp.value.trim().slice(0, 16);
+          editingFriendUid = null;
+          expandedFriendUid = null;
+          const nextList = updateFriendRemark(f.uid, nextRemark);
+          void sendVisitMenuCmd({ action: 'update-friend-remark', uid: f.uid, remark: nextRemark });
+          showMenuVisitBanner(`✏️ 已备注「${nextRemark || f.lastNick || f.uid}」`, 'ok', false);
+          renderMenuSavedFriendsList({ ...snap, savedFriends: nextList });
+        };
+        inp.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            commit();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            editingFriendUid = null;
+            renderMenuSavedFriendsList(snap);
+          }
+        });
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'vf-btn knock';
+        saveBtn.textContent = '保存';
+        saveBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          commit();
+        });
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'vf-btn';
+        cancelBtn.textContent = '取消';
+        cancelBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          editingFriendUid = null;
+          renderMenuSavedFriendsList(snap);
+        });
+        editRow.append(inp, saveBtn, cancelBtn);
+        card.appendChild(editRow);
+        window.setTimeout(() => {
+          inp.focus();
+          inp.select();
+        }, 20);
+      } else if (isConfirmingDel) {
+        const confirmRow = document.createElement('div');
+        confirmRow.className = 'visit-friend-confirm';
+        const lbl = document.createElement('span');
+        lbl.className = 'visit-friend-confirm-lbl';
+        lbl.textContent = `移除「${displayName}」？`;
+        const btns = document.createElement('span');
+        btns.className = 'visit-friend-confirm-btns';
+
+        const yesBtn = document.createElement('button');
+        yesBtn.type = 'button';
+        yesBtn.className = 'vf-btn del is-confirm';
+        yesBtn.textContent = '确认删除';
+        yesBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (confirmDeleteFriendTimer !== null) {
+            window.clearTimeout(confirmDeleteFriendTimer);
+            confirmDeleteFriendTimer = null;
+          }
+          confirmDeleteFriendUid = null;
+          expandedFriendUid = null;
+          if (viewingChatFriendUid === f.uid) {
+            closeMenuFriendChatViewer();
+          }
+          const nextList = removeSavedFriend(f.uid);
+          void sendVisitMenuCmd({ action: 'delete-friend', uid: f.uid });
+          showMenuVisitBanner(`🗑️ 已移除好友「${displayName}」`, 'info', false);
+          renderMenuVisitSnapshot({ ...snap, savedFriends: nextList });
+        });
+
+        const noBtn = document.createElement('button');
+        noBtn.type = 'button';
+        noBtn.className = 'vf-btn';
+        noBtn.textContent = '取消';
+        noBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (confirmDeleteFriendTimer !== null) {
+            window.clearTimeout(confirmDeleteFriendTimer);
+            confirmDeleteFriendTimer = null;
+          }
+          confirmDeleteFriendUid = null;
+          renderMenuSavedFriendsList(snap);
+        });
+
+        btns.append(yesBtn, noBtn);
+        confirmRow.append(lbl, btns);
+        card.appendChild(confirmRow);
+      } else {
+        const drawer = document.createElement('div');
+        drawer.className = 'visit-friend-drawer';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'vf-btn';
+        editBtn.style.flex = '1';
+        editBtn.textContent = '✏️ 改备注';
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          editingFriendUid = f.uid;
+          confirmDeleteFriendUid = null;
+          renderMenuSavedFriendsList(snap);
+        });
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'vf-btn';
+        copyBtn.style.flex = '1';
+        copyBtn.textContent = '📋 复制UID';
+        copyBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void copyTextToClipboard(f.uid).then(() => {
+            expandedFriendUid = null;
+            showMenuVisitBanner(`✓ 已复制 ${displayName} 的 UID (${f.uid})`, 'ok', false);
+            renderMenuSavedFriendsList(snap);
+          });
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'vf-btn del';
+        delBtn.textContent = '🗑️ 删除';
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          confirmDeleteFriendUid = f.uid;
+          if (confirmDeleteFriendTimer !== null) window.clearTimeout(confirmDeleteFriendTimer);
+          confirmDeleteFriendTimer = window.setTimeout(() => {
+            confirmDeleteFriendTimer = null;
+            if (confirmDeleteFriendUid === f.uid) {
+              confirmDeleteFriendUid = null;
+              if (lastMenuVisitSnap) renderMenuSavedFriendsList(lastMenuVisitSnap);
+            }
+          }, 4000);
+          renderMenuSavedFriendsList(snap);
+        });
+
+        drawer.append(editBtn, copyBtn, delBtn);
+        card.appendChild(drawer);
+      }
+    }
+
+    listEl.appendChild(card);
+  }
+}
+
+function renderMenuRecentFriends(snap: VisitPublicSnapshot): void {
+  const recentRow = document.getElementById('visit-recent-row');
+  if (!recentRow) return;
+  recentRow.innerHTML = '';
+  const savedFriends = snap.savedFriends ?? getSavedFriends();
+  const savedUids = new Set(savedFriends.map((f) => f.uid));
+  const unsavedRecent = snap.recentFriends.filter((f) => !savedUids.has(f.uid));
+  if (snap.phase === 'idle' && unsavedRecent.length > 0) {
+    recentRow.classList.remove('hidden');
+    for (const f of unsavedRecent.slice(0, 3)) {
+      const isKnockingThisRecent = Boolean(snap.outgoingKnock?.targetUid === f.uid);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      if (isKnockingThisRecent) {
+        chip.className = 'visit-recent-chip is-knocking-cancel';
+        chip.dataset.action = 'visit-cancel-knock';
+        chip.textContent = `✕ 取消 · ${f.nick}`;
+        chip.title = `正在敲 ${f.nick} (${f.uid}) 的门，点击取消`;
+      } else {
+        chip.className = 'visit-recent-chip';
+        chip.textContent = `🕘 ${f.nick} (${f.uid})`;
+        chip.title = `给 ${f.nick} (${f.uid}) 敲门`;
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const inp = document.getElementById('visit-target-uid-input') as HTMLInputElement | null;
+          if (inp) inp.value = f.uid;
+          startOptimisticMenuKnock(f.uid, f.nick);
+          void sendVisitMenuCmd({ action: 'knock', targetUid: f.uid, mode: 'desk' });
+        });
+      }
+      recentRow.appendChild(chip);
+    }
+  } else {
+    recentRow.classList.add('hidden');
+  }
+}
+
+function setMenuKnockButtonWaiting(waiting: boolean): void {
+  const knockBtn = document.getElementById('btn-visit-knock') as HTMLButtonElement | null;
+  if (!knockBtn) return;
+  knockBtn.classList.toggle('is-waiting', waiting);
+  knockBtn.textContent = waiting ? '✕ 取消' : '🚪敲门';
+  knockBtn.title = waiting ? '取消本次敲门' : '敲好友的门一起桌面串门';
+}
+
+function startOptimisticMenuKnock(targetUid: string, targetLabel?: string): void {
+  visitWasWaitingOutgoing = true;
+  setMenuKnockButtonWaiting(true);
+  if (lastMenuVisitSnap && lastMenuVisitSnap.phase === 'idle') {
+    lastMenuVisitSnap = {
+      ...lastMenuVisitSnap,
+      outgoingKnock: {
+        targetUid,
+        targetNick: targetLabel,
+        sentAt: Date.now(),
+      },
+    };
+    renderMenuSavedFriendsList(lastMenuVisitSnap);
+    renderMenuRecentFriends(lastMenuVisitSnap);
+  }
+}
+
+function cancelMenuOutgoingKnock(): void {
+  visitWasWaitingOutgoing = false;
+  setMenuKnockButtonWaiting(false);
+  if (lastMenuVisitSnap && lastMenuVisitSnap.outgoingKnock) {
+    lastMenuVisitSnap = {
+      ...lastMenuVisitSnap,
+      outgoingKnock: null,
+    };
+    renderMenuSavedFriendsList(lastMenuVisitSnap);
+    renderMenuRecentFriends(lastMenuVisitSnap);
+  }
+  showMenuVisitBanner('已取消本次敲门', 'info', false);
+  void sendVisitMenuCmd({ action: 'cancel-knock' });
+}
+
+function showMenuVisitBanner(
+  _text: string,
+  _kind: 'info' | 'waiting' | 'ok' | 'warn' | 'error',
+  _showCancel: boolean,
+): void {
+  // Inline status/notice banner intentionally removed from the Visit tab UI.
+}
+
+function renderMenuVisitSnapshot(snap: VisitPublicSnapshot): void {
+  const prevVisitLocked = isVisitMultiplayerLocked();
+  lastMenuVisitSnap = snap;
+  const nextVisitLocked = isVisitMultiplayerLocked();
+  notifyInlineSkillsVisitState(nextVisitLocked);
+  if (prevVisitLocked !== nextVisitLocked) {
+    if (!nextVisitLocked) {
+      hideSoloGameVisitLockNotice();
+    }
+    syncFishingUI();
+  }
+  const uidEl = document.getElementById('visit-drawer-uid');
+  const visitTabDotEl = document.getElementById('tab-visit-live-dot');
+  const visitTabBadgeEl = document.getElementById('tab-visit-badge');
+  const netDotEl = document.getElementById('visit-net-dot');
+  const netTextEl = document.getElementById('visit-net-text');
+  const onlineEl = document.getElementById('visit-online-tag');
+  const nickInput = document.getElementById('visit-nick-input') as HTMLInputElement | null;
+  const activeBox = document.getElementById('visit-active-box');
+  const activeLabel = document.getElementById('visit-active-label');
+  const savePeerBtn = document.getElementById('btn-visit-save-current-peer');
+  const reqFriendBtn = document.getElementById('btn-visit-req-friend') as HTMLButtonElement | null;
+  const friendReqBar = document.getElementById('visit-friend-req-bar');
+  const friendReqText = document.getElementById('visit-friend-req-text');
+  const presetChatBox = document.getElementById('visit-preset-chat-box');
+  const bubbleRow = document.getElementById('visit-bubble-row');
+  const peekActions = document.getElementById('visit-peeking-actions');
+  const roomControls = document.getElementById('visit-room-controls');
+  const playIdleBox = document.getElementById('visit-play-idle');
+  const demoRow = document.getElementById('visit-demo-row');
+  const savedFriends = snap.savedFriends ?? getSavedFriends();
+
+  const hadWaiting = visitWasWaitingOutgoing;
+  const hadMatching = visitWasMatching;
+  const isWaitingOutgoing = Boolean(snap.outgoingKnock) && snap.phase === 'idle';
+  visitWasWaitingOutgoing = isWaitingOutgoing;
+  visitWasMatching = Boolean(snap.matching);
+
+  if (uidEl) uidEl.textContent = snap.myUid;
+  if (nickInput && document.activeElement !== nickInput) {
+    nickInput.value = snap.myNick;
+  }
+  if (netDotEl) {
+    netDotEl.className = `visit-net-dot ${snap.status === 'online' ? 'online' : snap.status === 'offline' ? 'offline' : ''}`;
+  }
+  if (netTextEl) {
+    if (snap.status === 'online') netTextEl.textContent = `已连线 · ${snap.rttMs}ms`;
+    else if (snap.status === 'reconnecting') netTextEl.textContent = '重连中…';
+    else netTextEl.textContent = '连接中继…';
+  }
+  if (onlineEl) {
+    onlineEl.textContent = `在线 ${snap.onlineCount} 猫`;
+  }
+  const incomingReqCount = snap.incomingFriendRequests?.length ?? 0;
+  const isVisitLive = snap.phase !== 'idle' || isWaitingOutgoing || Boolean(snap.matching);
+  if (visitTabBadgeEl) {
+    visitTabBadgeEl.textContent = incomingReqCount > 9 ? '9+' : String(incomingReqCount);
+    visitTabBadgeEl.classList.toggle('hidden', incomingReqCount <= 0);
+  }
+  if (visitTabDotEl) {
+    visitTabDotEl.classList.toggle('hidden', incomingReqCount > 0 || !isVisitLive);
+  }
+  setMenuKnockButtonWaiting(isWaitingOutgoing);
+
+  // Friend accepted our knock or blind-box matched -> auto-close menu cleanly so user sees both desktop cats immediately!
+  if ((hadWaiting || hadMatching) && snap.phase === 'visiting' && snap.room) {
+    window.setTimeout(() => {
+      closeMenu();
+    }, 480);
+  }
+
+  renderMenuIncomingFriendRequests(snap);
+  renderMenuSavedFriendsList(snap);
+  syncVisitSubtabDom(snap);
+
+  const curDoorPolicy: VisitDoorPolicy = normalizeVisitDoorPolicy(
+    snap.doorPolicy ?? getSavedVisitDoorPolicy(),
+  );
+  document.querySelectorAll<HTMLButtonElement>('#visit-door-chips [data-policy]').forEach((chip) => {
+    chip.classList.toggle('active', chip.dataset.policy === curDoorPolicy);
+  });
+
+  renderMenuRecentFriends(snap);
+
+  // Keep subtabs clean: hide Demo link while visiting; toggle Play idle box vs active box
+  demoRow?.classList.toggle('hidden', snap.phase !== 'idle');
+  playIdleBox?.classList.toggle('hidden', snap.phase !== 'idle');
+  if (snap.matching && snap.matchVibe) {
+    selectedMenuMatchVibe = normalizeMenuMatchVibe(snap.matchVibe);
+  }
+  renderMenuMatchVibeGrid(snap);
+
+  if (activeBox && activeLabel && peekActions && roomControls) {
+    if (snap.pendingKnock) {
+      const disp = resolveFriendDisplayName(snap.pendingKnock.fromUid, snap.pendingKnock.fromNick, savedFriends);
+      activeBox.classList.remove('hidden');
+      peekActions.classList.remove('hidden');
+      roomControls.classList.toggle('hidden', !(snap.phase === 'visiting' && snap.room));
+      savePeerBtn?.classList.add('hidden');
+      reqFriendBtn?.classList.add('hidden');
+      friendReqBar?.classList.add('hidden');
+      activeLabel.textContent =
+        snap.phase === 'visiting' && snap.room
+          ? `🚪 ${disp} (${snap.pendingKnock.fromUid}) 来敲门啦（开门将切换串门对象）`
+          : `🚪 ${disp} (${snap.pendingKnock.fromUid}) 正在桌面探头敲门！`;
+    } else if (snap.phase === 'visiting' && snap.room) {
+      const isAnon = Boolean(snap.room.anonymous);
+      const freeUnlocked = snap.room.freeChatUnlocked !== false;
+      const fState = snap.room.friendState ?? (isAnon ? 'none' : 'friends');
+      const disp = isAnon
+        ? snap.room.peer.nick
+        : resolveFriendDisplayName(snap.room.peer.uid, snap.room.peer.nick, savedFriends);
+      const alreadySaved = !isAnon && savedFriends.some((f) => f.uid === snap.room?.peer.uid);
+      activeBox.classList.remove('hidden');
+      peekActions.classList.add('hidden');
+      roomControls.classList.remove('hidden');
+      savePeerBtn?.classList.toggle('hidden', isAnon || alreadySaved || snap.demoMode);
+      if (reqFriendBtn) {
+        const showReq = isAnon && !snap.demoMode;
+        reqFriendBtn.classList.toggle('hidden', !showReq);
+        if (showReq) {
+          if (fState === 'sent') {
+            reqFriendBtn.textContent = '⏳ 待同意';
+            reqFriendBtn.disabled = true;
+          } else if (fState === 'declined' || snap.room.friendReqUsed) {
+            reqFriendBtn.textContent = '已申请(1/1)';
+            reqFriendBtn.disabled = true;
+          } else if (fState === 'received') {
+            reqFriendBtn.textContent = '⭐ 同意互加';
+            reqFriendBtn.disabled = false;
+          } else {
+            reqFriendBtn.textContent = '⭐ 加好友';
+            reqFriendBtn.disabled = false;
+          }
+        }
+      }
+      if (friendReqBar) {
+        const showIncoming = isAnon && fState === 'received' && !snap.demoMode;
+        friendReqBar.classList.toggle('hidden', !showIncoming);
+        if (showIncoming && friendReqText) {
+          friendReqText.textContent = `⭐ ${snap.room.incomingFriendReqNick || disp} 想和你互加好友`;
+        }
+      }
+      presetChatBox?.classList.toggle('hidden', freeUnlocked || snap.demoMode);
+      bubbleRow?.classList.toggle('hidden', !freeUnlocked && !snap.demoMode);
+      activeLabel.textContent = snap.demoMode
+        ? `🐾 ${disp}（本地试看 · 可拖窗/叠叠乐）`
+        : isAnon
+          ? `🎲 ${disp}（匿名盲盒 · UID 隐藏）`
+          : `🐾 ${disp} (${snap.room.peer.uid}) 正在桌面串门`;
+    } else {
+      activeBox.classList.add('hidden');
+      peekActions.classList.add('hidden');
+      roomControls.classList.add('hidden');
+      savePeerBtn?.classList.add('hidden');
+      reqFriendBtn?.classList.add('hidden');
+      friendReqBar?.classList.add('hidden');
+    }
+  }
+}
+
+function getCurrentCatNameTagFallback(): string {
+  const curCat = catList.find((c) => c.id === settings.catBreed);
+  const entry = resolveCatNameTagEntry(
+    settings.catBreed || 'black',
+    settings.catNameTags,
+    curCat?.name,
+    curCat?.builtin !== false,
+  );
+  return entry?.name?.trim().slice(0, 16) || '';
+}
+
+function readStoredLocalVisitUid(): string {
+  try {
+    const existing = localStorage.getItem(VISIT_UID_STORAGE_KEY);
+    if (existing && isCanonicalOwnUid(existing)) return existing;
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
+async function resolveCanonicalMenuVisitUid(useTauri: boolean): Promise<string> {
+  if (lastMenuVisitSnap?.myUid && isCanonicalOwnUid(lastMenuVisitSnap.myUid)) {
+    return lastMenuVisitSnap.myUid;
+  }
+  const existingLocalUid = readStoredLocalVisitUid();
+  if (useTauri) {
+    try {
+      const synced = await invoke<string>('sync_client_uid', { uid: existingLocalUid || '' });
+      if (synced && isCanonicalOwnUid(synced)) {
+        return saveVisitUid(synced);
+      }
+    } catch {
+      // fall through to local UID fallback
+    }
+  }
+  return existingLocalUid || getOrCreateVisitUid();
+}
+
+async function initMenuVisitDrawer(inTauri: boolean): Promise<void> {
+  const uid = await resolveCanonicalMenuVisitUid(inTauri);
+  const nick = getSavedVisitNick(getCurrentCatNameTagFallback());
+  renderMenuVisitSnapshot({
+    myUid: uid,
+    myNick: nick,
+    status: 'connecting',
+    rttMs: 0,
+    onlineCount: 1,
+    phase: 'idle',
+    demoMode: false,
+    guestAside: false,
+    myGuestProp: getSavedVisitGuestProp(),
+    doorPolicy: normalizeVisitDoorPolicy(getSavedVisitDoorPolicy()),
+    pendingKnock: null,
+    room: null,
+    recentFriends: getRecentFriends(),
+    savedFriends: getSavedFriends(),
+  });
+
+  const nickInput = document.getElementById('visit-nick-input') as HTMLInputElement | null;
+  if (nickInput) {
+    nickInput.value = nick;
+    const commitNick = () => {
+      const saved = saveVisitNick(nickInput.value, getCurrentCatNameTagFallback());
+      nickInput.value = saved;
+      void sendVisitMenuCmd({ action: 'update-nick', nick: saved });
+    };
+    nickInput.addEventListener('change', commitNick);
+    nickInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        commitNick();
+        nickInput.blur();
+      }
+    });
+  }
+
+  const targetInput = document.getElementById('visit-target-uid-input') as HTMLInputElement | null;
+  targetInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      document.getElementById('btn-visit-knock')?.click();
+    }
+  });
+
+  const searchInput = document.getElementById('visit-friend-search-input') as HTMLInputElement | null;
+  searchInput?.addEventListener('input', () => {
+    visitFriendSearchQuery = searchInput.value;
+    if (lastMenuVisitSnap) renderMenuSavedFriendsList(lastMenuVisitSnap);
+  });
+
+  document.getElementById('btn-vfcp-close')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeMenuFriendChatViewer();
+  });
+  document.getElementById('btn-vfcp-save-toggle')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void setVisitChatHistoryEnabled(!menuChatHistoryEnabled).then((next) => {
+      menuChatHistoryEnabled = next;
+      renderMenuFriendChatPanel(false);
+      showMenuVisitBanner(
+        next ? '💾 已开启本机留存（仅存本机，服务端不留存）' : '🫥 已开启阅后即焚（新消息不写入本机）',
+        'info',
+        false,
+      );
+    });
+  });
+  document.getElementById('btn-vfcp-clear')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!viewingChatFriendUid || viewingChatRecords.length === 0) return;
+    const now = Date.now();
+    if (now > menuChatClearConfirmUntil) {
+      menuChatClearConfirmUntil = now + 3500;
+      const clearBtn = document.getElementById('btn-vfcp-clear') as HTMLButtonElement | null;
+      if (clearBtn) {
+        clearBtn.classList.add('is-confirm');
+        clearBtn.textContent = '确认?';
+      }
+      if (menuChatClearConfirmTimer !== null) window.clearTimeout(menuChatClearConfirmTimer);
+      menuChatClearConfirmTimer = window.setTimeout(() => {
+        resetMenuChatClearConfirm();
+      }, 3550);
+      return;
+    }
+    const targetUid = viewingChatFriendUid;
+    const targetName = viewingChatFriendName || targetUid;
+    resetMenuChatClearConfirm();
+    void clearVisitChatHistory(targetUid).then(() => {
+      viewingChatRecords = [];
+      delete menuChatPeerCounts[targetUid];
+      renderMenuFriendChatPanel(false);
+      if (lastMenuVisitSnap) renderMenuSavedFriendsList(lastMenuVisitSnap);
+      showMenuVisitBanner(`🗑️ 已清空与「${targetName}」的本机聊天记录`, 'info', false);
+    });
+  });
+
+  const bubbleInput = document.getElementById('visit-bubble-input') as HTMLInputElement | null;
+  bubbleInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const txt = bubbleInput.value.trim().slice(0, 24);
+      if (txt) {
+        bubbleInput.value = '';
+        void sendVisitMenuCmd({ action: 'send-bubble', text: txt });
+      }
+    }
+  });
+
+  if (inTauri) {
+    try {
+      await listen<VisitPublicSnapshot>(VISIT_EVENT_STATE, (ev) => {
+        if (ev.payload) renderMenuVisitSnapshot(ev.payload);
+      });
+      await listen<VisitChatHistoryUpdatedEvent>(VISIT_CHAT_HISTORY_UPDATED_EVENT, (ev) => {
+        const payload = ev.payload;
+        if (payload) {
+          menuChatHistoryEnabled = payload.enabled !== false;
+        }
+        void refreshMenuChatHistory(viewingChatFriendUid, Boolean(viewingChatFriendUid));
+      });
+    } catch {
+      // ignore listener registration failure in non-Tauri / fallback environments
+    }
+  }
+  void refreshMenuChatHistory(null, false);
+  if (visitBridgeChannel) {
+    visitBridgeChannel.onmessage = (ev) => {
+      const msg = ev.data as { type?: string; payload?: VisitPublicSnapshot } | null;
+      if (msg?.type === 'state' && msg.payload) {
+        renderMenuVisitSnapshot(msg.payload);
+      }
+    };
+  }
+  visitDrawerInitialized = true;
+  if (activeTab === 'visit') {
+    if (!document.hidden) {
+      syncVisitDrawerOpenState(true);
+    }
+    void sendVisitMenuCmd({ action: 'request-state' });
+  }
 }
 
 void bootstrap();

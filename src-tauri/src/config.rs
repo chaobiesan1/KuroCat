@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn default_cat_breed() -> String {
@@ -13,6 +15,10 @@ fn default_lao_wu_handover() -> bool {
 }
 
 fn default_mcp_enabled() -> bool {
+    true
+}
+
+fn default_ask_bubble_enabled() -> bool {
     true
 }
 
@@ -703,6 +709,11 @@ pub struct AppSettings {
     pub mcp_enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
+    /// Desktop confirmation bubble (`POST /ask` + `--hook --ask`) for local AI tools.
+    /// Enabled by default (opt-out in menu), strictly loopback + no-Origin, and restricted
+    /// from remote MCP mutation (#272).
+    #[serde(default = "default_ask_bubble_enabled")]
+    pub ask_bubble_enabled: bool,
     #[serde(default = "default_keyboard_layout")]
     pub keyboard_layout: String,
     #[serde(default)]
@@ -713,6 +724,8 @@ pub struct AppSettings {
     pub keyboard_orientation: String,
     #[serde(default = "default_privacy_password_guard")]
     pub privacy_password_guard: bool,
+    #[serde(default)]
+    pub hide_from_capture: bool,
     #[serde(default = "default_tail_key_mode")]
     pub tail_key_mode: String,
     #[serde(default = "default_tail_key_ids")]
@@ -797,11 +810,13 @@ impl Default for AppSettings {
             lao_wu_handover: default_lao_wu_handover(),
             mcp_enabled: default_mcp_enabled(),
             mcp_port: default_mcp_port(),
+            ask_bubble_enabled: default_ask_bubble_enabled(),
             keyboard_layout: default_keyboard_layout(),
             trackpad_enabled: false,
             white_keyboard: false,
             keyboard_orientation: default_keyboard_orientation(),
             privacy_password_guard: default_privacy_password_guard(),
+            hide_from_capture: false,
             tail_key_mode: default_tail_key_mode(),
             tail_key_ids: default_tail_key_ids(),
             obs_enabled: default_obs_enabled(),
@@ -830,13 +845,40 @@ impl Default for AppSettings {
     }
 }
 
+/// Optional sanitized profile name from `KUROCAT_DEV_PROFILE` (e.g. `cat2`) for running an
+/// isolated second desktop instance alongside the primary KuroCat during local co-op testing.
+/// Unset or invalid values return `None`, leaving normal single-instance behavior untouched.
+pub fn sanitize_dev_profile_suffix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+pub fn dev_profile_suffix() -> Option<String> {
+    std::env::var("KUROCAT_DEV_PROFILE")
+        .ok()
+        .and_then(|v| sanitize_dev_profile_suffix(&v))
+}
+
 pub fn app_data_dir() -> PathBuf {
+    let folder = match dev_profile_suffix() {
+        Some(profile) => format!("kuro-cat-pet-profile-{profile}"),
+        None => "kuro-cat-pet".to_string(),
+    };
     #[cfg(windows)]
     {
         let base = std::env::var("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("kuro-cat-pet")
+        base.join(folder)
     }
     #[cfg(target_os = "macos")]
     {
@@ -845,14 +887,14 @@ pub fn app_data_dir() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."));
         home.join("Library")
             .join("Application Support")
-            .join("kuro-cat-pet")
+            .join(folder)
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let home = std::env::var("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        home.join(".config").join("kuro-cat-pet")
+        home.join(".config").join(folder)
     }
 }
 
@@ -907,24 +949,68 @@ pub fn load_settings() -> AppSettings {
     AppSettings::default()
 }
 
+/// Writes a persistent state/config file safely across platforms:
+/// - On Windows (#295, #320): overwrites in-place (`OpenOptions::write + truncate` + `sync_all`)
+///   so we never create `.tmp` files or invoke `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` /
+///   `DeleteFileW`, which third-party anti-delete / recycle-bin minifilter drivers intercept and
+///   route into `$Recycle.Bin`.
+/// - On macOS/Linux: writes to a sibling `.tmp` file, syncs, and atomically renames into place.
+pub(crate) fn write_file_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        let _ = f.sync_all();
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        static NEXT_WRITE: AtomicUsize = AtomicUsize::new(0);
+        let write_id = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.{write_id}.tmp", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(bytes)?;
+            let _ = f.sync_all();
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if fs::rename(&tmp_path, path).is_err() {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?;
+            f.write_all(bytes)?;
+            let _ = f.sync_all();
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
+}
+
 pub fn save_settings(settings: &AppSettings) {
     let _ = try_save_settings(settings);
 }
 
 pub fn try_save_settings(settings: &AppSettings) -> std::io::Result<()> {
-    static NEXT_WRITE: AtomicUsize = AtomicUsize::new(0);
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
-    let write_id = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
-    let temporary_path = path.with_extension(format!("json.{}.{write_id}.tmp", std::process::id()));
-    let result = fs::write(&temporary_path, json).and_then(|()| fs::rename(&temporary_path, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary_path);
-    }
-    result
+    write_file_safely(&path, json.as_bytes())
 }
 
 #[cfg(windows)]
@@ -1749,5 +1835,51 @@ mod tests {
         json_val.as_object_mut().unwrap().remove("obsEyeAnchor");
         let legacy: AppSettings = serde_json::from_value(json_val).unwrap();
         assert_eq!(legacy.obs_eye_anchor, "center");
+    }
+
+    #[test]
+    fn write_file_safely_truncates_in_place_without_leaving_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "kurocat-write-safe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("aquarium.json");
+        write_file_safely(&target, b"{\"fish\":[\"starlight_whale\",\"oarfish\"]}").unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"fish\":[\"starlight_whale\",\"oarfish\"]}"
+        );
+        // Shorter overwrite must truncate cleanly with zero trailing bytes and zero leftover `.tmp` files.
+        write_file_safely(&target, b"{\"fish\":[]}").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"fish\":[]}");
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["aquarium.json".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hide_from_capture_defaults_to_false_and_round_trips() {
+        let mut s = AppSettings::default();
+        assert!(!s.hide_from_capture);
+
+        let mut json_val = serde_json::to_value(&s).unwrap();
+        assert_eq!(json_val["hideFromCapture"].as_bool(), Some(false));
+
+        // Legacy settings.json without `hideFromCapture` must deserialize to `false`.
+        json_val.as_object_mut().unwrap().remove("hideFromCapture");
+        let legacy: AppSettings = serde_json::from_value(json_val).unwrap();
+        assert!(!legacy.hide_from_capture);
+
+        // Enabling `hide_from_capture` round-trips cleanly.
+        s.hide_from_capture = true;
+        let saved = serde_json::to_value(&s).unwrap();
+        assert_eq!(saved["hideFromCapture"].as_bool(), Some(true));
+        let back: AppSettings = serde_json::from_value(saved).unwrap();
+        assert!(back.hide_from_capture);
     }
 }

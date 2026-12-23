@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import type { Character3DAdapter, Character3DFrameState } from './customCharacterTypes';
+import type {
+  Character3DAdapter,
+  Character3DFrameState,
+  Character3DFramingBounds,
+  CharacterArmCaptureSpec,
+} from './customCharacterTypes';
 import {
+  CharacterSpaceBoneRotator,
   createScopedAnimeLights,
   disposeGlbObject,
   loadGlbModel,
@@ -169,6 +175,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private readonly leftRestTip = new THREE.Vector3(-0.42, 0.36, 0.68);
   private readonly restLeftArmDir = new THREE.Vector3(0, -0.5, 0.866).normalize();
   private restLeftArmLen = 0.58;
+  private readonly framingBounds: Character3DFramingBounds | null;
 
   // Strictly phase-accumulated clocks (zero elapsed * dynamicFreq glitches)
   private breathPhase = 0;
@@ -398,6 +405,20 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.restLeftArmLen = clampNum(armVec.length(), 0.28, 1.15);
       this.restLeftArmDir.copy(armVec).normalize();
     }
+
+    const fullBox = new THREE.Box3();
+    for (const s of staged) fullBox.union(s.box);
+    if (!fullBox.isEmpty()) {
+      const topY = Math.max(0, fullBox.max.y);
+      const tiltAllowance = Math.min(0.10, topY * 0.03);
+      this.framingBounds = {
+        leftExtent: Math.max(0, -fullBox.min.x) + 0.36 + tiltAllowance,
+        rightExtent: Math.max(0, fullBox.max.x) + tiltAllowance,
+        topY,
+      };
+    } else {
+      this.framingBounds = null;
+    }
   }
 
   public isReady(): boolean {
@@ -624,6 +645,48 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     );
   }
 
+  public getFramingBounds(): Character3DFramingBounds | null {
+    return this.disposed ? null : this.framingBounds;
+  }
+
+  public getHeadFocusBox(): THREE.Box3 | null {
+    if (this.disposed) return null;
+    this.root.updateMatrixWorld(true);
+    if (this.mounts.head.children.length > 0) {
+      const headBox = new THREE.Box3().setFromObject(this.mounts.head);
+      if (!headBox.isEmpty()) return headBox;
+    }
+    const fullBox = new THREE.Box3().setFromObject(this.root);
+    if (fullBox.isEmpty()) return null;
+    const h = Math.max(0.05, fullBox.max.y - fullBox.min.y);
+    return new THREE.Box3(
+      new THREE.Vector3(fullBox.min.x, fullBox.max.y - h * 0.42, fullBox.min.z),
+      fullBox.max.clone(),
+    );
+  }
+
+  public getArmCaptureSpec(side: 'left' | 'right'): CharacterArmCaptureSpec | null {
+    if (this.disposed) return null;
+    this.root.updateMatrixWorld(true);
+    let mount = side === 'left' ? this.mounts.leftArm : this.mounts.rightArm;
+    if (mount.children.length === 0) {
+      mount = side === 'left' ? this.mounts.rightArm : this.mounts.leftArm;
+    }
+    if (mount.children.length === 0) return null;
+    const box = new THREE.Box3().setFromObject(mount);
+    if (box.isEmpty()) return null;
+    return {
+      kind: 'objects',
+      objects: [mount],
+      shoulderWorld: mount.getWorldPosition(new THREE.Vector3()),
+      handWorld: new THREE.Vector3(
+        (box.min.x + box.max.x) * 0.5,
+        box.min.y,
+        (box.min.z + box.max.z) * 0.5,
+      ),
+    };
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -650,11 +713,15 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
   private readonly lights: ScopedAnimeLights;
   private readonly modelHolder = new THREE.Group();
   private readonly ikSolver = new TwoBoneIKSolver();
+  private readonly headRotator = new CharacterSpaceBoneRotator();
 
   private loadedScene: THREE.Group | null = null;
   private humanoidRig: GlbHumanoidRig | null = null;
   private mixer: THREE.AnimationMixer | null = null;
+  private readonly proceduralBaseQuats = new Map<THREE.Bone, THREE.Quaternion>();
+  private framingBounds: Character3DFramingBounds | null = null;
   private ready = false;
+  private failed = false;
   private visible = false;
   private disposed = false;
 
@@ -672,14 +739,13 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
   // Smooth mouse grip & arm IK blending states
   private mouseBlend = 0;
   private mousePress = 0;
+  private mouseShiftTargetX = 0;
   private leftArmIkWeight = 0;
   private rightArmIkWeight = 0;
   private thinkAmt = 0;
   private readonly leftTargetSmooth = new THREE.Vector3(-0.6, 0.25, 0.72);
   private readonly rightTargetSmooth = new THREE.Vector3(0.45, 0.25, 0.72);
 
-  private readonly tmpEuler = new THREE.Euler();
-  private readonly tmpQuat = new THREE.Quaternion();
   private readonly tmpUpperPre = new THREE.Quaternion();
   private readonly tmpLowerPre = new THREE.Quaternion();
   private readonly tmpUpperPost = new THREE.Quaternion();
@@ -689,7 +755,7 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
   private readonly tmpPoleW = new THREE.Vector3();
   private readonly tmpLocal = new THREE.Vector3();
 
-  constructor(id: string, spec: Glb3DSpec, onLoaded?: () => void) {
+  constructor(id: string, spec: Glb3DSpec, onLoaded?: () => void, onError?: (err: unknown) => void) {
     this.id = id;
     this.root.name = `PlazaGlb3D_${id}`;
     this.root.visible = false;
@@ -705,11 +771,18 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
 
     const src = spec.dataUrl || spec.url;
     if (src) {
-      void this.loadAsync(src, onLoaded);
+      void this.loadAsync(src, onLoaded, onError);
+    } else {
+      this.failed = true;
+      onError?.(new Error('Missing GLB model source'));
     }
   }
 
-  private async loadAsync(src: string, onLoaded?: () => void): Promise<void> {
+  private async loadAsync(
+    src: string,
+    onLoaded?: () => void,
+    onError?: (err: unknown) => void,
+  ): Promise<void> {
     try {
       const { gltf, rig } = await loadGlbModel(src, {
         isCancelled: () => this.disposed,
@@ -742,12 +815,34 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
       );
       scene.rotation.y = this.baseFacingYaw;
 
-      this.loadedScene = scene;
-      this.modelHolder.add(scene);
-
       if (rig.bones.head || rig.viewerLeftArm || rig.viewerRightArm) {
         this.humanoidRig = rig;
+        this.initProceduralBaseQuats(rig);
       }
+
+      // Measure post-scale / post-yaw bounds in modelHolder local space (before parenting under root)
+      scene.updateMatrixWorld(true);
+      const fittedBox = new THREE.Box3().setFromObject(scene);
+      if (
+        !fittedBox.isEmpty() &&
+        Number.isFinite(fittedBox.min.x) &&
+        Number.isFinite(fittedBox.max.x) &&
+        Number.isFinite(fittedBox.max.y)
+      ) {
+        const maxShift = this.computeMaxMouseShift();
+        const topY = Math.max(0, fittedBox.max.y);
+        const tiltAllowance = Math.min(0.10, topY * 0.03);
+        this.framingBounds = {
+          leftExtent: Math.max(0, -fittedBox.min.x) + maxShift + tiltAllowance,
+          rightExtent: Math.max(0, fittedBox.max.x) + tiltAllowance,
+          topY,
+        };
+      } else {
+        this.framingBounds = null;
+      }
+
+      this.loadedScene = scene;
+      this.modelHolder.add(scene);
 
       if (gltf.animations && gltf.animations.length > 0) {
         this.mixer = new THREE.AnimationMixer(scene);
@@ -756,16 +851,25 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
       }
 
       this.ready = true;
+      this.failed = false;
       this.root.visible = this.visible;
       this.lights.setEnabled(this.visible);
       onLoaded?.();
     } catch (err) {
-      console.warn('[KuroCat-3D] failed to load Plaza GLB character:', this.id, err);
+      if (!this.disposed) {
+        this.failed = true;
+        console.warn('[KuroCat-3D] failed to load Plaza GLB character:', this.id, err);
+        onError?.(err);
+      }
     }
   }
 
   public isReady(): boolean {
     return this.ready && !this.disposed;
+  }
+
+  public hasFailed(): boolean {
+    return this.failed && !this.disposed;
   }
 
   public setVisible(visible: boolean): void {
@@ -798,6 +902,36 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     this.boopBounce = 1;
   }
 
+  private computeMaxMouseShift(): number {
+    const leftArm = this.humanoidRig?.viewerLeftArm ?? null;
+    if (!leftArm || !this.humanoidRig) {
+      // Unrigged / non-humanoid GLB: keep lateral lean subtle so wide models do not clip the left edge
+      return 0.14;
+    }
+    const localArmReach =
+      (leftArm.upperLen + leftArm.lowerLen) * (this.humanoidRig.scene.scale.x || 1);
+    // Short-armed chibi GLBs (reach ~0.4-0.8) slide toward the left-side mouse so hands reach cleanly;
+    // long-armed humanoids (reach >= 1.35) already reach naturally with catRoot's -0.11 mouseScootX,
+    // avoiding double-shifting wide wings/props past the left viewport border.
+    return clampNum(0.46 - localArmReach * 0.30, 0.06, 0.36);
+  }
+
+  private initProceduralBaseQuats(rig: GlbHumanoidRig): void {
+    this.proceduralBaseQuats.clear();
+    const bones: (THREE.Bone | undefined)[] = [
+      rig.bones.head,
+      rig.viewerLeftArm?.upperArm,
+      rig.viewerLeftArm?.lowerArm,
+      rig.viewerRightArm?.upperArm,
+      rig.viewerRightArm?.lowerArm,
+    ];
+    for (const bone of bones) {
+      if (!bone || this.proceduralBaseQuats.has(bone)) continue;
+      const rest = rig.restPoses.get(bone);
+      this.proceduralBaseQuats.set(bone, (rest ? rest.restQuat : bone.quaternion).clone());
+    }
+  }
+
   /** Solves 2-bone IK on a humanoid arm and smoothly blends over its base/clip pose. */
   private applyBlendedArmIK(
     rig: GlbHumanoidRig,
@@ -808,22 +942,10 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     chinPole = false,
   ): void {
     if (blendWeight <= 0.005) {
-      if (!this.mixer) {
-        const uRest = rig.restPoses.get(arm.upperArm);
-        const lRest = rig.restPoses.get(arm.lowerArm);
-        if (uRest) arm.upperArm.quaternion.copy(uRest.restQuat);
-        if (lRest) arm.lowerArm.quaternion.copy(lRest.restQuat);
-      }
       return;
     }
 
-    // Snapshot pre-IK pose (rest pose when no AnimationMixer, or current animation clip pose)
-    if (!this.mixer) {
-      const uRest = rig.restPoses.get(arm.upperArm);
-      const lRest = rig.restPoses.get(arm.lowerArm);
-      if (uRest) arm.upperArm.quaternion.copy(uRest.restQuat);
-      if (lRest) arm.lowerArm.quaternion.copy(lRest.restQuat);
-    }
+    // Snapshot clean pre-IK pose (rest pose or post-mixer clip pose restored at the start of update())
     this.tmpUpperPre.copy(arm.upperArm.quaternion);
     this.tmpLowerPre.copy(arm.lowerArm.quaternion);
 
@@ -882,8 +1004,28 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     this.root.rotation.copy(state.rootRot);
     this.root.scale.setScalar(state.rootScale);
 
+    if (this.humanoidRig) {
+      if (this.mixer) {
+        // Restore procedurally-driven bones to their last clean clip/rest pose BEFORE mixer.update(dt),
+        // so Three.js PropertyMixer's unchanged-track skip never accumulates head gaze or freezes arm IK.
+        for (const [bone, baseQ] of this.proceduralBaseQuats) {
+          bone.quaternion.copy(baseQ);
+        }
+      } else {
+        for (const pose of this.humanoidRig.restPoses.values()) {
+          pose.bone.quaternion.copy(pose.restQuat);
+        }
+      }
+    }
+
     if (this.mixer) {
       this.mixer.update(dt);
+    }
+
+    if (this.mixer && this.proceduralBaseQuats.size > 0) {
+      for (const [bone, baseQ] of this.proceduralBaseQuats) {
+        baseQ.copy(bone.quaternion);
+      }
     }
 
     const isMousing =
@@ -923,19 +1065,17 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     const ta = thinkAllowed ? clampNum(state.thinkAmt ?? 0, 0, 1) * (1 - mb) : 0;
     const thinkPhase = state.thinkPhase ?? 0;
     this.thinkAmt = ta;
-    const hasHeadBone = Boolean(this.humanoidRig?.bones.head && !this.mixer);
+    const hasHeadBone = Boolean(this.humanoidRig?.bones.head);
     const holderThinkTilt = hasHeadBone ? 0 : ta;
-    const leftArmForReach = this.humanoidRig?.viewerLeftArm ?? null;
-    const armReachRatio = leftArmForReach
-      ? clampNum((leftArmForReach.upperLen + leftArmForReach.lowerLen) * (this.humanoidRig?.scene.scale.x || 1) / 0.72, 0.45, 1.15)
-      : 1;
-    const maxMouseShift = clampNum(0.46 - armReachRatio * 0.14, 0.28, 0.44);
-    let bodyShiftX = -Math.min(0.32, maxMouseShift) * mb;
-    let bodyShiftZ = 0.06 * mb;
+    const maxMouseShift = this.computeMaxMouseShift();
     if (isMousing) {
       this.tmpLocal.copy(state.leftPawWorld).sub(state.rootPos).multiplyScalar(invScale);
-      bodyShiftX = clampNum((this.tmpLocal.x + 0.42) * 0.42, -maxMouseShift, 0) * mb;
+      this.mouseShiftTargetX = clampNum((this.tmpLocal.x + 0.42) * 0.42, -maxMouseShift, 0);
+    } else if (mb <= 0.002) {
+      this.mouseShiftTargetX = 0;
     }
+    const bodyShiftX = this.mouseShiftTargetX * mb;
+    const bodyShiftZ = 0.06 * mb;
 
     const breath = Math.sin(this.breathPhase) * 0.018 * (1 + state.sleepAmt * 0.4);
     const sq = clampNum(state.squash * 0.05, -0.05, 0.08);
@@ -960,23 +1100,19 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
 
     // Humanoid head gaze & 2-bone arm IK for real mouse grip + key pressing + thinking chin-lift
     if (this.humanoidRig) {
-      if (!this.mixer) {
-        const head = this.humanoidRig.bones.head;
-        const headRest = head ? this.humanoidRig.restPoses.get(head) : undefined;
-        if (head && headRest) {
-          this.tmpEuler.set(
-            clampNum(-state.lookY * 0.22, -0.32, 0.32) + state.sleepAmt * 0.2 + mb * 0.04 - 0.08 * ta,
-            clampNum(state.lookX * 0.34, -0.45, 0.45) +
-              mb * 0.08 +
-              (-0.10 + Math.sin(thinkPhase * 0.5) * 0.06) * ta,
-            (0.11 + Math.sin(thinkPhase) * 0.032) * ta,
-          );
-          this.tmpQuat.setFromEuler(this.tmpEuler);
-          head.quaternion.copy(headRest.restQuat).multiply(this.tmpQuat);
-        }
-      }
-
       this.root.updateMatrixWorld(true);
+
+      const head = this.humanoidRig.bones.head;
+      if (head) {
+        const pitchX =
+          clampNum(-state.lookY * 0.22, -0.32, 0.32) + state.sleepAmt * 0.2 + mb * 0.04 - 0.08 * ta;
+        const yawY =
+          clampNum(state.lookX * 0.34, -0.45, 0.45) +
+          mb * 0.08 +
+          (-0.1 + Math.sin(thinkPhase * 0.5) * 0.06) * ta;
+        const rollZ = (0.11 + Math.sin(thinkPhase) * 0.032) * ta;
+        this.headRotator.apply(this.humanoidRig, this.modelHolder, head, pitchX, yawY, rollZ, true);
+      }
 
       const leftArm = this.humanoidRig.viewerLeftArm;
       const rightArm = this.humanoidRig.viewerRightArm;
@@ -1040,6 +1176,59 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
     }
   }
 
+  public getFramingBounds(): Character3DFramingBounds | null {
+    if (!this.ready || this.disposed) return null;
+    return this.framingBounds;
+  }
+
+  public getHeadFocusBox(): THREE.Box3 | null {
+    if (!this.ready || !this.loadedScene || this.disposed) return null;
+    this.root.updateMatrixWorld(true);
+    const fullBox = new THREE.Box3().setFromObject(this.loadedScene);
+    if (fullBox.isEmpty()) return null;
+    const headBone = this.humanoidRig?.bones.head;
+    if (headBone) {
+      const headPos = headBone.getWorldPosition(new THREE.Vector3());
+      const fullH = Math.max(0.4, fullBox.max.y - fullBox.min.y);
+      const topSpan = Math.max(0.16, fullBox.max.y - headPos.y);
+      const r = Math.max(0.18, Math.min(topSpan * 0.72, fullH * 0.24));
+      const cy = Math.min(fullBox.max.y - r * 0.85, headPos.y + r * 0.35);
+      return new THREE.Box3(
+        new THREE.Vector3(headPos.x - r, cy - r, headPos.z - r),
+        new THREE.Vector3(headPos.x + r, cy + r, headPos.z + r),
+      );
+    }
+    const fullH = Math.max(0.2, fullBox.max.y - fullBox.min.y);
+    const fullW = Math.max(0.2, fullBox.max.x - fullBox.min.x);
+    const headH = fullH * 0.36;
+    const halfW = Math.min(fullW * 0.5, headH * 0.62);
+    const cx = (fullBox.min.x + fullBox.max.x) * 0.5;
+    const cz = (fullBox.min.z + fullBox.max.z) * 0.5;
+    const halfZ = Math.max(0.15, (fullBox.max.z - fullBox.min.z) * 0.5);
+    return new THREE.Box3(
+      new THREE.Vector3(cx - halfW, fullBox.max.y - headH, cz - halfZ),
+      new THREE.Vector3(cx + halfW, fullBox.max.y, cz + halfZ),
+    );
+  }
+
+  public getArmCaptureSpec(side: 'left' | 'right'): CharacterArmCaptureSpec | null {
+    if (!this.ready || !this.humanoidRig || this.disposed) return null;
+    const rig = this.humanoidRig;
+    const arm =
+      side === 'left'
+        ? (rig.viewerLeftArm ?? rig.viewerRightArm)
+        : (rig.viewerRightArm ?? rig.viewerLeftArm);
+    if (!arm) return null;
+    return {
+      kind: 'skinned',
+      root: this.root,
+      upperArmBone: arm.upperArm,
+      lowerArmBone: arm.lowerArm,
+      handBone: arm.hand,
+      sideSign: arm.restSideSign,
+    };
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -1050,6 +1239,8 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
       this.mixer.stopAllAction();
       this.mixer = null;
     }
+    this.proceduralBaseQuats.clear();
+    this.framingBounds = null;
     this.lights.dispose();
     if (this.loadedScene) {
       disposeGlbObject(this.loadedScene);

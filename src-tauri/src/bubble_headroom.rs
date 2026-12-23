@@ -1,20 +1,21 @@
 use serde::Serialize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread::ThreadId;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::AppState;
 
 /// Hard upper bound for temporary upward bubble headroom (logical CSS px).
-/// Fits up to 4 stacked two-line multi-session status pills plus an optional top-docked Skill Dock
-/// even at small pet scales (#291, #297).
-const MAX_HEADROOM_LOG: f64 = 360.0;
+/// Fits up to 4 stacked two-line multi-session status pills, optional top-docked Skill Dock,
+/// peeking guest knock cards, or spacious Piano Settlement cards even at small pet scales (#291, #297).
+const MAX_HEADROOM_LOG: f64 = 480.0;
 
-/// Hard upper bound for temporary horizontal bubble apron expansion (left + right combined,
-/// logical CSS px). Allows shrinking the cat down to 20% (`100px`) while keeping AI status
-/// bubbles at a comfortable ~280px readable width.
-const MAX_HORIZ_LOG: f64 = 220.0;
+/// Hard upper bound for temporary horizontal apron expansion (left + right combined,
+/// logical CSS px). Supports narrow-scale AI bubbles, transparent side-by-side friend visit cats,
+/// and spacious Piano Duet Settlement screens.
+const MAX_HORIZ_LOG: f64 = 480.0;
 
 /// Hard upper bound for the left-only apron the 2D cat walks into (logical CSS px).
 /// Three keyboard widths at the largest pet scale, plus the cat itself.
@@ -63,10 +64,157 @@ impl BubbleInsetsLog {
     }
 }
 
+/// Tolerance (physical px) for comparing a derived pet-stage height with the canonical one.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_BASE_HEIGHT_TOL: i32 = 2;
+
+/// Guards the pet "base height" derived from the live window against unexplained growth.
+///
+/// `apply_headroom_on_main` derives the stage as `window height - stored top inset`. That is
+/// only correct while the stored inset and the real window stay in sync. On X11 / XWayland the
+/// window manager applies resizes asynchronously, so a read-back taken right after `set_size`
+/// can return stale geometry, the stored inset ends up smaller than the real one, and every
+/// following bubble then treats the leftover strip as part of the stage: `new_h` ratchets up
+/// bubble by bubble until the window is pinned at the monitor height (reported as the pet
+/// "randomly becoming huge" with a clipped keyboard).
+///
+/// The stage height is never larger than the canonical `window_dimensions()` height (the only
+/// legit base resize goes through `resize_window_anchored_bottom_right`, which collapses the
+/// aprons first), so any excess above it is leftover apron, not stage. The pet is laid out at
+/// the bottom of the window, so the excess sits on top and is returned as `absorbed_top`.
+///
+/// Returns `(base_height, absorbed_top)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn clamp_base_height_to_canonical(
+    base_height: i32,
+    canonical_height: i32,
+) -> (i32, i32) {
+    if canonical_height < 1 || base_height <= canonical_height + LINUX_BASE_HEIGHT_TOL {
+        return (base_height.max(1), 0);
+    }
+    (canonical_height, base_height - canonical_height)
+}
+
+/// Whether a post-resize geometry read-back may be trusted on Linux.
+///
+/// A window manager can only make a window *bigger* than requested (minimum-track / min-size
+/// constraints), never smaller. Additionally, when shrinking (e.g. 380 -> 290 as stacked bubbles
+/// clear), an asynchronous X11/XWayland WM may still report the unchanged pre-resize `(prev_w,
+/// prev_h)`. In both cases the read-back is stale and must not overwrite stored insets.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_readback_is_applied(
+    actual_w: u32,
+    actual_h: u32,
+    requested_w: u32,
+    requested_h: u32,
+    prev_w: u32,
+    prev_h: u32,
+) -> bool {
+    if actual_w < requested_w || actual_h < requested_h {
+        return false;
+    }
+    if (requested_w != prev_w || requested_h != prev_h) && actual_w == prev_w && actual_h == prev_h
+    {
+        return false;
+    }
+    true
+}
+
+/// Canonical pet stage dimensions `(width_phys, height_phys)` for the current `keyboardLayout`
+/// + `scale` at `dpi`. Returns `None` while `handover_stage` temporarily widens the stage.
+#[cfg(not(target_os = "macos"))]
+fn canonical_stage_size_phys(app: &AppHandle, dpi: f64) -> Option<(i32, i32)> {
+    if crate::handover_stage::is_active(app) {
+        return None;
+    }
+    let state = app.state::<AppState>();
+    let (layout, scale) = {
+        let s = state.settings.lock().ok()?;
+        (s.keyboard_layout.clone(), s.scale)
+    };
+    let (base_w_log, base_h_log) = crate::window_dimensions(&layout, scale);
+    let safe_dpi = dpi.max(0.1);
+    Some((
+        (base_w_log * safe_dpi).round().max(1.0) as i32,
+        (base_h_log * safe_dpi).round().max(1.0) as i32,
+    ))
+}
+
+/// Resolves the physical bubble insets currently baked into the live native window rect
+/// `(win_w, win_h)` at `current_dpi`.
+///
+/// When Windows drags a window across mixed-DPI monitors (`WM_DPICHANGED`, e.g. 150% -> 100%),
+/// the OS linearly rescales the entire HWND (both pet stage AND active bubble headroom) to
+/// `current_dpi`. Subtracting stale `stored_dpi` physical insets from the rescaled `current_dpi`
+/// window would permanently shrink (higher -> lower DPI) or bloat (lower -> higher DPI) the pet
+/// stage. Whenever DPI changed since the insets were stored, derive current physical insets from
+/// the DPI-invariant logical insets (`stored_log * current_dpi`).
+pub(crate) fn effective_current_insets_phys(
+    stored_phys: BubbleInsetsPhys,
+    stored_log: BubbleInsetsLog,
+    stored_dpi: f64,
+    current_dpi: f64,
+    win_w: f64,
+    win_h: f64,
+) -> BubbleInsetsPhys {
+    if !stored_phys.is_active() && !stored_log.is_active() {
+        return BubbleInsetsPhys::default();
+    }
+    let dpi = current_dpi.max(0.1);
+    let dpi_changed = stored_dpi > 0.05 && (stored_dpi - dpi).abs() > 0.01;
+    let raw = if dpi_changed || !stored_phys.is_active() {
+        BubbleInsetsPhys {
+            top: (stored_log.top.max(0.0) * dpi).round() as i32,
+            left: (stored_log.left.max(0.0) * dpi).round() as i32,
+            right: (stored_log.right.max(0.0) * dpi).round() as i32,
+        }
+    } else {
+        stored_phys
+    };
+    sanitize_insets_for_window(raw, win_w, win_h)
+}
+
+/// Guards the derived pet stage rect `(base_x, base_y, base_w, base_h)` against mixed-DPI
+/// `WM_DPICHANGED` rounding drift, stale-inset subtraction, or async WM shrink/growth races.
+/// Because bubble aprons only extend upward and horizontally, the bottom edge (`pos_y + win_h`)
+/// and horizontal stage center (`base_x + base_w / 2`) stay invariant when snapping a drifted
+/// stage back to the canonical `window_dimensions(layout, scale) * dpi` size.
+///
+/// Returns `(base_x, base_y, base_w, base_h, corrected)`.
+pub(crate) fn canonicalize_stage_rect_phys(
+    pos_y: i32,
+    win_h: i32,
+    base_x: i32,
+    base_y: i32,
+    base_w: i32,
+    base_h: i32,
+    canon_w: i32,
+    canon_h: i32,
+    force_snap: bool,
+) -> (i32, i32, i32, i32, bool) {
+    if canon_w < 1 || canon_h < 1 {
+        return (base_x, base_y, base_w.max(1), base_h.max(1), false);
+    }
+    const TOL: i32 = 2;
+    let drifted =
+        force_snap || (base_w - canon_w).abs() > TOL || (base_h - canon_h).abs() > TOL;
+    if !drifted {
+        return (base_x, base_y, base_w.max(1), base_h.max(1), false);
+    }
+    let stage_bottom = pos_y.saturating_add(win_h);
+    let stage_cx = base_x.saturating_add(base_w / 2);
+    let next_x = stage_cx.saturating_sub(canon_w / 2);
+    let next_y = stage_bottom.saturating_sub(canon_h);
+    (next_x, next_y, canon_w, canon_h, true)
+}
+
 #[derive(Default, Clone, Copy)]
 struct HeadroomState {
     log: BubbleInsetsLog,
     phys: BubbleInsetsPhys,
+    dpi: f64,
     epoch: u64,
     /// Left-only walking apron requested by the 2D cat, added outside the bubble apron.
     roam_req_log: f64,
@@ -82,6 +230,8 @@ pub(crate) struct RoamApronLog {
     pub insets: BubbleInsetsLog,
     pub walk_left: f64,
 }
+
+static DPI_RECONCILE_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct BubbleHeadroom(Mutex<HeadroomState>);
@@ -185,6 +335,14 @@ pub(crate) fn compute_horizontal_extension(
     } else {
         (ideal_left, ideal_right)
     }
+}
+
+pub(crate) fn is_active(app: &AppHandle) -> bool {
+    app.state::<BubbleHeadroom>()
+        .0
+        .lock()
+        .map(|s| s.phys.is_active() || s.log.is_active())
+        .unwrap_or(false)
 }
 
 pub(crate) fn insets_phys(app: &AppHandle) -> BubbleInsetsPhys {
@@ -339,11 +497,35 @@ fn apply_headroom_on_main(
         (pos.x, pos.y, sz.width, sz.height)
     };
 
-    let safe_cur = sanitize_insets_for_window(cur.phys, f64::from(win_w), f64::from(win_h));
-    let base_x = pos_x + safe_cur.left;
-    let base_y = pos_y + safe_cur.top;
-    let base_w = (win_w as i32 - safe_cur.left - safe_cur.right).max(1);
-    let base_h = (win_h as i32 - safe_cur.top).max(1);
+    let dpi_changed = cur.dpi > 0.05 && (cur.dpi - dpi).abs() > 0.01;
+    let safe_cur = effective_current_insets_phys(
+        cur.phys,
+        cur.log,
+        cur.dpi,
+        dpi,
+        f64::from(win_w),
+        f64::from(win_h),
+    );
+    let raw_base_x = pos_x + safe_cur.left;
+    let raw_base_y = pos_y + safe_cur.top;
+    let raw_base_w = (win_w as i32 - safe_cur.left - safe_cur.right).max(1);
+    let raw_base_h = (win_h as i32 - safe_cur.top).max(1);
+    let (base_x, base_y, base_w, base_h, stage_corrected) =
+        if let Some((canon_w, canon_h)) = canonical_stage_size_phys(app, dpi) {
+            canonicalize_stage_rect_phys(
+                pos_y,
+                win_h as i32,
+                raw_base_x,
+                raw_base_y,
+                raw_base_w,
+                raw_base_h,
+                canon_w,
+                canon_h,
+                dpi_changed,
+            )
+        } else {
+            (raw_base_x, raw_base_y, raw_base_w, raw_base_h, false)
+        };
     let base_width_log = f64::from(base_w) / dpi;
     let base_height_log = f64::from(base_h) / dpi;
 
@@ -405,7 +587,17 @@ fn apply_headroom_on_main(
         left: target_left_phys,
         right: target_right_phys,
     };
-    if target_phys == cur.phys && safe_cur == cur.phys {
+    let new_x = base_x - target_phys.left;
+    let new_y = base_y - target_phys.top;
+    let new_w = (base_w + target_phys.left + target_phys.right).max(1) as u32;
+    let new_h = (base_h + target_phys.top).max(1) as u32;
+    if target_phys == cur.phys
+        && safe_cur == cur.phys
+        && !stage_corrected
+        && !dpi_changed
+        && new_w == win_w
+        && new_h == win_h
+    {
         let settled = BubbleInsetsLog {
             top: f64::from(cur.phys.top) / dpi,
             left: f64::from(cur.phys.left) / dpi,
@@ -420,8 +612,10 @@ fn apply_headroom_on_main(
             if guard.epoch == cur.epoch && guard.phys == cur.phys {
                 if (cur.log.base_width - base_width_log).abs() > 0.01
                     || (cur.log.base_height - base_height_log).abs() > 0.01
+                    || (cur.dpi - dpi).abs() > 0.01
                 {
                     guard.log = settled;
+                    guard.dpi = dpi;
                 }
                 guard.last_top_log = requested_top_log;
                 guard.last_horiz_log = requested_horiz_log;
@@ -430,10 +624,6 @@ fn apply_headroom_on_main(
         return Ok(settled);
     }
 
-    let new_x = base_x - target_phys.left;
-    let new_y = base_y - target_phys.top;
-    let new_w = (base_w + target_phys.left + target_phys.right).max(1) as u32;
-    let new_h = (base_h + target_phys.top).max(1) as u32;
     apply_atomic_frame(&win, new_x, new_y, new_w, new_h)?;
 
     // Read back the actual post-resize geometry so OS minimum-track clamping never desyncs
@@ -450,7 +640,11 @@ fn apply_headroom_on_main(
             .zip(win.outer_size().ok())
             .map(|(p, s)| (p.x, p.y, s.width, s.height));
         if let Some((ax, ay, aw, ah)) = actual_rect {
-            if aw == new_w && ah == new_h {
+            #[cfg(target_os = "linux")]
+            let stale_readback = !linux_readback_is_applied(aw, ah, new_w, new_h, win_w, win_h);
+            #[cfg(not(target_os = "linux"))]
+            let stale_readback = false;
+            if stale_readback || (aw == new_w && ah == new_h) {
                 target_phys
             } else {
                 let extra_w = (aw as i32 - base_w).max(0);
@@ -490,6 +684,7 @@ fn apply_headroom_on_main(
     };
     guard.log = actual_log;
     guard.phys = actual_phys;
+    guard.dpi = dpi;
     guard.roam_phys = roam_phys.min(actual_phys.left);
     guard.last_top_log = requested_top_log;
     guard.last_horiz_log = requested_horiz_log;
@@ -572,6 +767,7 @@ fn apply_headroom_on_main(
                 };
                 guard.log = actual_log;
                 guard.phys = actual_phys;
+                guard.dpi = dpi;
                 return Ok(actual_log);
             }
         } else {
@@ -591,6 +787,7 @@ fn apply_headroom_on_main(
             };
             guard.log = actual_log;
             guard.phys = actual_phys;
+            guard.dpi = dpi;
             return Ok(actual_log);
         }
     };
@@ -732,6 +929,7 @@ pub(crate) fn notify_resize_settled(app: &AppHandle) {
         let mut guard = holder.0.lock().unwrap();
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.phys = BubbleInsetsPhys::default();
+        guard.dpi = 0.0;
         guard.log = BubbleInsetsLog {
             top: 0.0,
             left: 0.0,
@@ -790,7 +988,9 @@ pub(crate) fn reclamp_after_drag(app: &AppHandle) {
         let phys_changed = guard.phys != prev_phys;
         let log_changed = (actual.top - prev_log.top).abs() >= 0.5
             || (actual.left - prev_log.left).abs() >= 0.5
-            || (actual.right - prev_log.right).abs() >= 0.5;
+            || (actual.right - prev_log.right).abs() >= 0.5
+            || (actual.base_width - prev_log.base_width).abs() >= 0.5
+            || (actual.base_height - prev_log.base_height).abs() >= 0.5;
         if !phys_changed && !log_changed {
             return Ok(None);
         }
@@ -830,26 +1030,130 @@ pub(crate) fn collapse_on_main_thread(app: &AppHandle) {
     let _ = app.emit_to("main", "kuro-bubble-headroom-reset", epoch);
 }
 
-pub(crate) fn dpi_changed(app: &AppHandle) {
-    let active = {
-        let holder = app.state::<BubbleHeadroom>();
-        let cur = *holder.0.lock().unwrap();
-        cur.phys.is_active() || cur.log.is_active()
-    };
-    if !active {
+/// Ensures `main` matches its canonical `window_dimensions(layout, scale) * dpi` physical size
+/// after a mixed-DPI monitor transition when no bubble apron is active (zero-op if already exact).
+pub(crate) fn ensure_canonical_size_after_dpi(app: &AppHandle) {
+    if is_active(app) {
+        reclamp_after_drag(app);
         return;
     }
+    let _ = on_window_thread(app, |app| apply_headroom_on_main(app, 0.0, 0.0, None));
+}
+
+pub(crate) fn dpi_changed(app: &AppHandle, new_scale_factor: f64) {
+    let new_dpi = if new_scale_factor.is_finite() && new_scale_factor >= 0.25 {
+        new_scale_factor
+    } else {
+        app.get_webview_window("main")
+            .and_then(|w| w.scale_factor().ok())
+            .unwrap_or(1.0)
+            .max(0.1)
+    };
+
+    // Synchronously rescale stored physical insets to `new_dpi` right inside `ScaleFactorChanged`
+    // so downstream callers (`strip_headroom_rect`, `visit_guest_window::sync_if_docked`, and
+    // `reclamp_after_drag`) never subtract stale old-DPI physical insets from the new-DPI HWND.
+    let active = {
+        let holder = app.state::<BubbleHeadroom>();
+        let mut guard = holder.0.lock().unwrap();
+        let active = guard.phys.is_active() || guard.log.is_active();
+        if active {
+            guard.phys = BubbleInsetsPhys {
+                top: (guard.log.top.max(0.0) * new_dpi).round() as i32,
+                left: (guard.log.left.max(0.0) * new_dpi).round() as i32,
+                right: (guard.log.right.max(0.0) * new_dpi).round() as i32,
+            };
+        }
+        guard.dpi = new_dpi;
+        active
+    };
+
+    // NEVER invoke `SetWindowPos` / `collapse` while a native drag is active: fighting the 120Hz
+    // drag loop can shove the window back across the mixed-DPI monitor seam (`WM_DPICHANGED`
+    // ping-pong). Drag release immediately runs `reclamp_after_drag` / `ensure_canonical_size_after_dpi`.
+    let is_dragging = app.state::<AppState>().dragging.load(Ordering::Acquire) || {
+        #[cfg(windows)]
+        {
+            crate::is_win_native_drag_active()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    if is_dragging {
+        return;
+    }
+
+    let gen = DPI_RECONCILE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        collapse(&app);
+        // Coalesce burst `WM_DPICHANGED` notifications before reconciling so we emit at most one
+        // atomic settle frame and never ping-pong across a monitor seam.
+        std::thread::sleep(Duration::from_millis(35));
+        if DPI_RECONCILE_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        let dragging_now = app.state::<AppState>().dragging.load(Ordering::Acquire) || {
+            #[cfg(windows)]
+            {
+                crate::is_win_native_drag_active()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if dragging_now {
+            return;
+        }
+        if active || is_active(&app) {
+            reclamp_after_drag(&app);
+        } else {
+            ensure_canonical_size_after_dpi(&app);
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linux_base_height_never_ratchets_above_canonical_stage() {
+        use super::clamp_base_height_to_canonical;
+        // Healthy: derived stage equals the canonical 98-layout stage at scale 0.5 (440 * 0.5).
+        assert_eq!(clamp_base_height_to_canonical(220, 220), (220, 0));
+        // A couple of px of rounding noise are not treated as apron.
+        assert_eq!(clamp_base_height_to_canonical(222, 220), (222, 0));
+        // Reported failure: window stuck at 280x1052 while the stage should be 220 -> the 832px
+        // strip is leftover apron and the stage must collapse back to 220.
+        assert_eq!(clamp_base_height_to_canonical(1052, 220), (220, 832));
+        // One ratchet step (a 160px bubble leaked into the stage) is undone as well.
+        assert_eq!(clamp_base_height_to_canonical(380, 220), (220, 160));
+        // Unknown canonical height disables the guard instead of collapsing the stage.
+        assert_eq!(clamp_base_height_to_canonical(380, 0), (380, 0));
+        assert_eq!(clamp_base_height_to_canonical(1, 0), (1, 0));
+    }
+
+    #[test]
+    fn linux_readback_smaller_than_request_is_stale() {
+        use super::linux_readback_is_applied;
+        // Exactly what was requested (grew 220 -> 380): applied.
+        assert!(linux_readback_is_applied(280, 380, 280, 380, 280, 220));
+        // WM enforced a larger minimum size: applied (and reconciled by the caller).
+        assert!(linux_readback_is_applied(300, 380, 280, 380, 280, 220));
+        // Stale pre-resize geometry when growing (still the old 220px-tall window): NOT applied.
+        assert!(!linux_readback_is_applied(280, 220, 280, 380, 280, 220));
+        assert!(!linux_readback_is_applied(210, 380, 280, 380, 210, 220));
+        // Stale pre-resize geometry when shrinking (380 -> 290, WM still reports old 380): NOT applied.
+        assert!(!linux_readback_is_applied(280, 380, 280, 290, 280, 380));
+        // Shrink applied cleanly (380 -> 290, WM reports 290): applied.
+        assert!(linux_readback_is_applied(280, 290, 280, 290, 280, 380));
+    }
+
     use super::{
-        compute_horizontal_extension, compute_top_extension, sanitize_insets_for_window,
-        sanitize_log_insets_for_window, BubbleInsetsLog, BubbleInsetsPhys,
+        canonicalize_stage_rect_phys, compute_horizontal_extension, compute_top_extension,
+        effective_current_insets_phys, sanitize_insets_for_window, sanitize_log_insets_for_window,
+        BubbleInsetsLog, BubbleInsetsPhys,
     };
 
     #[test]
@@ -1045,5 +1349,86 @@ mod tests {
                 assert!((log.top + log.base_height - f64::from(win_h) / dpi).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn mixed_dpi_high_to_low_and_low_to_high_never_shrinks_or_bloats_pet_stage() {
+        // Reproduces the reported dual-cat mixed-DPI monitor drag bug:
+        // Monitor A = 150% DPI (1.5), Monitor B = 100% DPI (1.0).
+        // Dual-cat visit keeps `top = 72`, `left = 40`, `right = 40` logical px active on a 250x230 pet.
+        let stored_log = BubbleInsetsLog {
+            top: 72.0,
+            left: 40.0,
+            right: 40.0,
+            base_width: 250.0,
+            base_height: 230.0,
+            epoch: 4,
+            stale: false,
+        };
+        let stored_phys_150 = BubbleInsetsPhys {
+            top: 108,  // 72 * 1.5
+            left: 60,  // 40 * 1.5
+            right: 60, // 40 * 1.5
+        };
+
+        // Windows WM_DPICHANGED linearly rescales the 150% HWND (495x453) down to 100% (330x302).
+        let win_w_100 = 330; // 250 + 40 + 40
+        let win_h_100 = 302; // 230 + 72
+        let eff_100 = effective_current_insets_phys(
+            stored_phys_150,
+            stored_log,
+            1.5,
+            1.0,
+            f64::from(win_w_100),
+            f64::from(win_h_100),
+        );
+        assert_eq!(eff_100, BubbleInsetsPhys { top: 72, left: 40, right: 40 });
+        assert_eq!(win_w_100 - eff_100.left - eff_100.right, 250);
+        assert_eq!(win_h_100 - eff_100.top, 230);
+
+        // Reverse drag: 100% -> 150% (HWND rescaled to 495x453 while stored_phys was 100%).
+        let stored_phys_100 = BubbleInsetsPhys { top: 72, left: 40, right: 40 };
+        let win_w_150 = 495;
+        let win_h_150 = 453;
+        let eff_150 = effective_current_insets_phys(
+            stored_phys_100,
+            stored_log,
+            1.0,
+            1.5,
+            f64::from(win_w_150),
+            f64::from(win_h_150),
+        );
+        assert_eq!(eff_150, stored_phys_150);
+        assert_eq!(win_w_150 - eff_150.left - eff_150.right, 375);
+        assert_eq!(win_h_150 - eff_150.top, 345);
+    }
+
+    #[test]
+    fn canonicalize_stage_rect_recovers_from_shrink_and_anchors_bottom_center() {
+        // Even if OS DPI drift somehow shrank derived base stage from 250x230 down to 190x180,
+        // canonicalize snaps cleanly back to 250x230 while keeping feet (bottom) and center X pinned.
+        let pos_y = 400;
+        let win_h = 252; // 180 + 72 top apron -> bottom = 652
+        let (bx, by, bw, bh, corrected) = canonicalize_stage_rect_phys(
+            pos_y,
+            win_h,
+            600, // base_x (center X = 600 + 95 = 695)
+            472, // base_y
+            190,
+            180,
+            250,
+            230,
+            false,
+        );
+        assert!(corrected);
+        assert_eq!((bw, bh), (250, 230));
+        assert_eq!(by + bh, pos_y + win_h); // feet stay pinned at 652
+        assert_eq!(bx + bw / 2, 695);       // horizontal center stays pinned at 695
+
+        // Within +/-2px tolerance and no DPI change: zero spurious correction.
+        let (bx2, by2, bw2, bh2, corr2) =
+            canonicalize_stage_rect_phys(400, 302, 570, 472, 249, 231, 250, 230, false);
+        assert!(!corr2);
+        assert_eq!((bx2, by2, bw2, bh2), (570, 472, 249, 231));
     }
 }

@@ -63,7 +63,7 @@ export class CatNameTag2D {
   }
 
   public isCollarActive(): boolean {
-    return this.config.collarEnabled ?? this.config.enabled;
+    return Boolean(this.config.enabled || this.config.collarEnabled);
   }
 
   public triggerGlint(): void {
@@ -138,46 +138,50 @@ export class CatNameTag2D {
     const rx = neckHalfW * 0.96;
     const dip = 10 - 5 * fold;
 
+    const showStrap = !this.config.pendantOnly && Boolean(this.config.collarEnabled ?? this.config.enabled);
+
     // 1) Collar strap or ball chain
-    if (strap.isChain) {
-      const beads = 19;
-      for (let i = 0; i <= beads; i++) {
-        const u = i / beads;
-        const bx = (u * 2 - 1) * rx;
-        const by = (1 - (u * 2 - 1) * (u * 2 - 1)) * dip;
-        ctx.fillStyle = strap.chainColor || pal.ringColor;
+    if (showStrap) {
+      if (strap.isChain) {
+        const beads = 19;
+        for (let i = 0; i <= beads; i++) {
+          const u = i / beads;
+          const bx = (u * 2 - 1) * rx;
+          const by = (1 - (u * 2 - 1) * (u * 2 - 1)) * dip;
+          ctx.fillStyle = strap.chainColor || pal.ringColor;
+          ctx.beginPath();
+          ctx.arc(bx, by, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = strap.chainHighlight || '#ffffff';
+          ctx.beginPath();
+          ctx.arc(bx - 0.6, by - 0.6, 0.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
         ctx.beginPath();
-        ctx.arc(bx, by, 2.2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = strap.chainHighlight || '#ffffff';
+        ctx.moveTo(-rx, 1.4);
+        ctx.quadraticCurveTo(0, dip + 6, rx, 1.4);
+        ctx.strokeStyle = 'rgba(0,0,0,0.26)';
+        ctx.lineWidth = 6.4;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
         ctx.beginPath();
-        ctx.arc(bx - 0.6, by - 0.6, 0.8, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(-rx, 0);
+        ctx.quadraticCurveTo(0, dip + 4.8, rx, 0);
+        ctx.strokeStyle = strap.edgeColor;
+        ctx.lineWidth = 5.4;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(-rx, -0.4);
+        ctx.quadraticCurveTo(0, dip + 4.1, rx, -0.4);
+        ctx.strokeStyle = strap.color;
+        ctx.lineWidth = 3.8;
+        ctx.lineCap = 'round';
+        ctx.stroke();
       }
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(-rx, 1.4);
-      ctx.quadraticCurveTo(0, dip + 6, rx, 1.4);
-      ctx.strokeStyle = 'rgba(0,0,0,0.26)';
-      ctx.lineWidth = 6.4;
-      ctx.lineCap = 'round';
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(-rx, 0);
-      ctx.quadraticCurveTo(0, dip + 4.8, rx, 0);
-      ctx.strokeStyle = strap.edgeColor;
-      ctx.lineWidth = 5.4;
-      ctx.lineCap = 'round';
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(-rx, -0.4);
-      ctx.quadraticCurveTo(0, dip + 4.1, rx, -0.4);
-      ctx.strokeStyle = strap.color;
-      ctx.lineWidth = 3.8;
-      ctx.lineCap = 'round';
-      ctx.stroke();
     }
 
     // The charm slides along the strap as the chin rolls into the tucked tail.
@@ -196,7 +200,7 @@ export class CatNameTag2D {
     };
 
     // 2) Optional petite micro-bell
-    if (this.config.withBell) {
+    if (this.config.withBell && !this.config.pendantOnly) {
       ctx.save();
       link(bellX, bellY);
       ctx.translate(bellX, bellY);
@@ -225,10 +229,12 @@ export class CatNameTag2D {
     // 3) Little Fish Charm (小鱼干猫牌 — compact petite proportion matching 3D)
     const w = 48 * scale;
     const h = 26.5 * scale;
+    const pendantYOffset = this.config.pendantOnly ? 7 : 0;
 
     ctx.save();
-    link(slide, ringY);
-    ctx.translate(slide, ringY);
+    const tagY = ringY + pendantYOffset;
+    link(slide, tagY);
+    ctx.translate(slide, tagY);
     ctx.rotate(swing - strapAngle);
 
     ctx.strokeStyle = strap.chainColor || pal.ringColor;
@@ -301,8 +307,8 @@ export class CatNameTag2D {
     ctx.restore();
 
     // Mirror the canvas transforms in logical space so the fish stays tappable on a rolled neck.
-    const cx = neckX + Math.cos(strapAngle) * slide - Math.sin(strapAngle) * ringY - Math.sin(swing) * tagCy;
-    const cy = neckY + Math.sin(strapAngle) * slide + Math.cos(strapAngle) * ringY + Math.cos(swing) * tagCy;
+    const cx = neckX + Math.cos(strapAngle) * slide - Math.sin(strapAngle) * tagY - Math.sin(swing) * tagCy;
+    const cy = neckY + Math.sin(strapAngle) * slide + Math.cos(strapAngle) * tagY + Math.cos(swing) * tagCy;
     const c = Math.abs(Math.cos(swing)), s = Math.abs(Math.sin(swing));
     const hw = (c * w + s * h) * 0.5 + 4;
     const hh = (c * h + s * w) * 0.5 + 4;

@@ -8,7 +8,9 @@ import type {
   AccessorySubmissionMode,
   AccessoryTabSlot,
   CatDimension,
+  CatPart2DId,
   CustomCatParts2D,
+  CustomPart2DData,
   Glb3DSpec,
   PlazaAdoptPackage,
   PlazaCharacterKind,
@@ -74,30 +76,97 @@ function resolvePlazaAssetUrl(rawUrl: string | undefined, assetId: string | unde
   return undefined;
 }
 
-async function fetchUrlAsDataUrl(url: string, timeoutMs = 10_000): Promise<string | null> {
-  if (!url || url.startsWith('data:')) return url || null;
+function isTauriOfficialPlazaUrl(url: string): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    '__TAURI_INTERNALS__' in window &&
+    /^https:\/\/kurocat\.org\/(?:api\/v1\/assets\/|skins\/api\/(?:v1\/)?(?:skins|accessories)\/code\/)/i.test(
+      url.trim(),
+    )
+  );
+}
+
+function decodeTauriBinaryResponse(raw: unknown): Uint8Array | null {
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    const v = raw as ArrayBufferView;
+    return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    return Uint8Array.from(raw as number[]);
+  }
+  return null;
+}
+
+async function fetchOfficialPlazaBytesViaTauri(url: string): Promise<Uint8Array | null> {
+  if (!isTauriOfficialPlazaUrl(url)) return null;
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    const resp = await fetch(url, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!resp.ok) return null;
-    const blob = await resp.blob();
-    const ab = await blob.arrayBuffer();
-    const bytes = new Uint8Array(ab);
-    let bin = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    const mime = blob.type || (url.endsWith('.glb') ? 'model/gltf-binary' : 'image/png');
-    return `data:${mime};base64,${btoa(bin)}`;
+    const raw = await invoke<ArrayBuffer>('fetch_plaza_asset_bytes', { url });
+    return decodeTauriBinaryResponse(raw);
   } catch {
     return null;
   }
 }
 
-async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBaseUrl: string): Promise<PlazaAdoptPackage> {
+function bytesToDataUrl(bytes: Uint8Array, mime: string): string {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:${mime};base64,${btoa(bin)}`;
+}
+
+function inferAssetMimeFromUrl(url: string): string {
+  const cleanPath = url.split('?')[0].split('#')[0].toLowerCase();
+  if (cleanPath.endsWith('.glb')) return 'model/gltf-binary';
+  if (cleanPath.endsWith('.webp')) return 'image/webp';
+  if (cleanPath.endsWith('.jpg') || cleanPath.endsWith('.jpeg')) return 'image/jpeg';
+  return 'image/png';
+}
+
+async function fetchUrlAsDataUrl(url: string, timeoutMs = 10_000): Promise<string | null> {
+  if (!url || url.startsWith('data:')) return url || null;
+  const fallbackMime = inferAssetMimeFromUrl(url);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { signal: ctrl.signal });
+    if (resp.ok) {
+      const ab = await resp.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      const headerMime = resp.headers.get('content-type')?.split(';')[0]?.trim() || '';
+      const mime = headerMime && headerMime !== 'application/octet-stream' ? headerMime : fallbackMime;
+      return bytesToDataUrl(bytes, mime);
+    }
+  } catch {
+    // fall through to Tauri proxy-resilient fallback below
+  } finally {
+    clearTimeout(timer);
+  }
+  const tauriBytes = await fetchOfficialPlazaBytesViaTauri(url);
+  if (tauriBytes && tauriBytes.byteLength > 0) {
+    return bytesToDataUrl(tauriBytes, fallbackMime);
+  }
+  return null;
+}
+
+export interface ResolveAdoptCodeOptions {
+  /** Skip downloading & Base64-inlining large GLB binaries (ideal for live Visit display so GLTFLoader streams directly via browser HTTP cache with zero JS heap bloat). */
+  skipInlineGlb?: boolean;
+  /** Skip Base64-inlining 2D sprite PNG/WebP layers (use direct HTTPS URLs for transient live previews). */
+  skipInlineSprite2d?: boolean;
+  /** Strip heavy studio editor blobs (`sourceDataUrl`, `paintDataUrl`) from `customParts3D`/`customParts2D` entries, keeping only `croppedDataUrl`, `keepDynamicFace`, `part`, `assetId`, and lightweight transforms (~67% less V8 heap during Visit). */
+  stripEditorPartBlobs?: boolean;
+  /** HTTP fetch timeout in ms for Plaza code resolution (defaults to 15_000). */
+  timeoutMs?: number;
+}
+
+async function hydrateOpenCharacterAssetsOffline(
+  pkg: PlazaAdoptPackage,
+  plazaBaseUrl: string,
+  options?: ResolveAdoptCodeOptions,
+): Promise<PlazaAdoptPackage> {
   let nextPkg: PlazaAdoptPackage = pkg;
 
   if (nextPkg.sprite2d && nextPkg.sprite2d.layers) {
@@ -107,7 +176,9 @@ async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBa
       entries.map(async ([k, ref]) => {
         if (!ref) return;
         const absUrl = resolvePlazaAssetUrl(ref.url, ref.assetId, plazaBaseUrl);
-        const dataUrl = ref.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 10_000) : null);
+        const dataUrl = options?.skipInlineSprite2d
+          ? ref.dataUrl || null
+          : ref.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 10_000) : null);
         hydratedLayers[k as keyof Sprite2DSpec['layers']] = {
           ...ref,
           ...(absUrl ? { url: absUrl } : {}),
@@ -126,7 +197,9 @@ async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBa
 
   if (nextPkg.glb3d) {
     const absUrl = resolvePlazaAssetUrl(nextPkg.glb3d.url, nextPkg.glb3d.assetId, plazaBaseUrl);
-    const dataUrl = nextPkg.glb3d.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 15_000) : null);
+    const dataUrl = options?.skipInlineGlb
+      ? nextPkg.glb3d.dataUrl || null
+      : nextPkg.glb3d.dataUrl || (absUrl ? await fetchUrlAsDataUrl(absUrl, 15_000) : null);
     nextPkg = {
       ...nextPkg,
       glb3d: {
@@ -240,6 +313,75 @@ async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBa
 
     if (accChanged) {
       nextPkg = { ...nextPkg, accessories: nextAcc };
+    }
+  }
+
+  // Hydrate customParts3D / customParts2D remote assetId/url refs and optionally strip heavy editor blobs
+  const hydrateCustomPartsMap = async (
+    parts: CustomCatParts2D | undefined,
+  ): Promise<CustomCatParts2D | undefined> => {
+    if (!parts || typeof parts !== 'object') return parts;
+    let changed = false;
+    const nextParts: CustomCatParts2D = { ...parts };
+    await Promise.all(
+      (Object.entries(nextParts) as Array<[CatPart2DId, CustomPart2DData | undefined]>).map(
+        async ([partId, entry]) => {
+          if (!entry || typeof entry !== 'object') return;
+          const rawRec = entry as unknown as Record<string, unknown> & {
+            croppedDataUrl?: string;
+            url?: string;
+            assetId?: string;
+            sourceDataUrl?: string;
+            paintDataUrl?: string;
+          };
+          let updated: Record<string, unknown> = rawRec;
+          let entryChanged = false;
+
+          const rawCrop = typeof rawRec.croppedDataUrl === 'string' ? rawRec.croppedDataUrl.trim() : '';
+          const hasValidCrop =
+            rawCrop.startsWith('data:') || rawCrop.startsWith('https://') || rawCrop.startsWith('http://');
+          if (!hasValidCrop && (rawRec.url || rawRec.assetId || rawCrop.startsWith('/'))) {
+            const absUrl = resolvePlazaAssetUrl(
+              typeof rawRec.url === 'string' && rawRec.url.trim() ? rawRec.url : rawCrop || undefined,
+              typeof rawRec.assetId === 'string' ? rawRec.assetId : undefined,
+              plazaBaseUrl,
+            );
+            const dataUrl = absUrl ? await fetchUrlAsDataUrl(absUrl, 12_000) : null;
+            if (dataUrl) {
+              updated = { ...updated, croppedDataUrl: dataUrl };
+              entryChanged = true;
+            }
+          }
+
+          if (options?.stripEditorPartBlobs && ('sourceDataUrl' in updated || 'paintDataUrl' in updated)) {
+            const stripped = { ...updated };
+            delete stripped.sourceDataUrl;
+            delete stripped.paintDataUrl;
+            updated = stripped;
+            entryChanged = true;
+          }
+
+          if (entryChanged) {
+            nextParts[partId] = updated as unknown as CustomPart2DData;
+            changed = true;
+          }
+        },
+      ),
+    );
+    return changed ? nextParts : parts;
+  };
+
+  if (nextPkg.customParts3D) {
+    const hydrated3d = await hydrateCustomPartsMap(nextPkg.customParts3D);
+    if (hydrated3d !== nextPkg.customParts3D) {
+      nextPkg = { ...nextPkg, customParts3D: hydrated3d };
+    }
+  }
+
+  if (nextPkg.customParts2D) {
+    const hydrated2d = await hydrateCustomPartsMap(nextPkg.customParts2D);
+    if (hydrated2d !== nextPkg.customParts2D) {
+      nextPkg = { ...nextPkg, customParts2D: hydrated2d };
     }
   }
 
@@ -459,6 +601,7 @@ export function normalizePlazaBaseUrl(raw?: string | null): string {
 export async function resolveAdoptCode(
   rawInput: string,
   plazaBaseUrl = DEFAULT_PLAZA_BASE_URL,
+  options?: ResolveAdoptCodeOptions,
 ): Promise<{ ok: true; pkg: PlazaAdoptPackage; source: 'offline' | 'plaza' | 'seed' } | { ok: false; error: string }> {
   const text = rawInput.trim();
   if (!text) return { ok: false, error: '请先粘贴导出码或领养码' };
@@ -470,23 +613,54 @@ export async function resolveAdoptCode(
 
   const code = text.toUpperCase();
   const base = normalizePlazaBaseUrl(plazaBaseUrl);
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
-    const resp = await fetch(`${base}/api/skins/code/${encodeURIComponent(code)}`, {
-      signal: ctrl.signal,
-    });
-    clearTimeout(timer);
-    if (resp.ok) {
-      const data = (await resp.json()) as { ok?: boolean; item?: unknown };
-      const parsed = data.ok ? normalizeAdoptPackage(data.item, base) : null;
-      if (parsed) {
-        const hydrated = await hydrateOpenCharacterAssetsOffline(parsed, base);
-        return { ok: true, pkg: hydrated, source: 'plaza' };
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  const endpoint = `${base}/api/skins/code/${encodeURIComponent(code)}`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      let resp: Response;
+      try {
+        resp = await fetch(endpoint, { signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
       }
+      if (resp.ok) {
+        const data = (await resp.json()) as { ok?: boolean; item?: unknown };
+        const parsed = data.ok ? normalizeAdoptPackage(data.item, base) : null;
+        if (parsed) {
+          const hydrated = await hydrateOpenCharacterAssetsOffline(parsed, base, options);
+          return { ok: true, pkg: hydrated, source: 'plaza' };
+        }
+        break;
+      }
+      if (resp.status >= 500 || resp.status === 429) {
+        throw new Error(`Plaza HTTP ${resp.status}`);
+      }
+      break;
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      // Browser fetch failed (e.g. broken system proxy in WebView2): try Rust proxy-resilient fetch!
+      const tauriBytes = await fetchOfficialPlazaBytesViaTauri(endpoint);
+      if (tauriBytes && tauriBytes.byteLength > 0) {
+        try {
+          const textJson = new TextDecoder().decode(tauriBytes);
+          const data = JSON.parse(textJson) as { ok?: boolean; item?: unknown };
+          const parsed = data.ok ? normalizeAdoptPackage(data.item, base) : null;
+          if (parsed) {
+            const hydrated = await hydrateOpenCharacterAssetsOffline(parsed, base, options);
+            return { ok: true, pkg: hydrated, source: 'plaza' };
+          }
+        } catch {
+          // fall through to offline seed presets
+        }
+      }
+      // Plaza server offline or unreachable; fall through to offline seed presets
     }
-  } catch {
-    // Plaza server offline or unreachable; fall through to offline seed presets
   }
 
   const seedHit = findOfflinePlazaPreset(code);
@@ -523,16 +697,15 @@ export async function openPackageInStudioWeb(
       ? `&tab=acc${options.slot ? `&slot=${encodeURIComponent(options.slot)}` : ''}`
       : '';
 
+  const editCtrl = new AbortController();
+  const editTimer = setTimeout(() => editCtrl.abort(), 5000);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
     const resp = await fetch(`${base}/api/studio/edit-session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pkg),
-      signal: ctrl.signal,
+      signal: editCtrl.signal,
     });
-    clearTimeout(timer);
     if (resp.ok) {
       const data = (await resp.json()) as { ok?: boolean; editId?: string };
       if (data.ok && data.editId) {
@@ -543,6 +716,8 @@ export async function openPackageInStudioWeb(
     }
   } catch {
     // Fallback to offline hash payload when local plaza server is unreachable
+  } finally {
+    clearTimeout(editTimer);
   }
 
   const offlineCode = await encodeOfflineAdoptCode(pkg);
@@ -914,11 +1089,10 @@ export async function resolveAccessoryCodeAsync(
 
   let sawNetworkError = false;
   for (const url of endpoints) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10_000);
       const resp = await fetch(url, { signal: ctrl.signal });
-      clearTimeout(timer);
       if (resp.status === 404) continue;
       if (!resp.ok) {
         sawNetworkError = true;
@@ -931,6 +1105,8 @@ export async function resolveAccessoryCodeAsync(
       }
     } catch {
       sawNetworkError = true;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

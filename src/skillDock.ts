@@ -5,6 +5,7 @@ import type { InstalledSkillMeta } from './menuInlineSkills';
 import { SKILL_HUD_CHANNEL_NAME, type SkillHudBroadcastMessage } from './overheadStack';
 import { CAT_PIANO_DOCK_ICON_SVG, CAT_PIANO_SKILL_ID } from './piano/catPianoSkillMeta';
 import {
+  evaluateDockLiveRate,
   formatDockCountdown,
   isSkillPinnedToDock,
   loadCustomSkillDockSlots,
@@ -54,6 +55,8 @@ export interface SkillDockSuppressState {
   piano?: boolean;
   treat?: boolean;
   tailPicker?: boolean;
+  visitCoop?: boolean;
+  teaserWand?: boolean;
   peek?: boolean;
   privacy?: boolean;
   paused?: boolean;
@@ -128,6 +131,7 @@ export class SkillDockController {
   private dragSnapTarget: 'top' | 'bottom' | null = null;
   private dragPreviewRx = 0.5;
   private dragPreviewRy = 0.94;
+  private peekEdge: 'none' | 'left' | 'right' = 'none';
   private suppressClickUntil = 0;
   private windowPointerMoveListener: ((ev: PointerEvent) => void) | null = null;
   private windowPointerUpListener: ((ev: PointerEvent) => void) | null = null;
@@ -146,6 +150,8 @@ export class SkillDockController {
     piano: false,
     treat: false,
     tailPicker: false,
+    visitCoop: false,
+    teaserWand: false,
     peek: false,
     privacy: false,
     paused: false,
@@ -163,10 +169,11 @@ export class SkillDockController {
   private localeUnsub: (() => void) | null = null;
   private disposed = false;
 
-  // Cached DOM references for fast zero-reflow keystroke & countdown updates
+  // Cached DOM references for fast zero-reflow keystroke, countdown & liveRate updates
   private dailyValueEl: HTMLElement | null = null;
   private dailyChipEl: HTMLButtonElement | null = null;
   private countdownValueEls = new Map<string, HTMLElement>();
+  private liveProgressEls = new Map<string, HTMLElement>();
   private lastRenderedSignature = '';
   private lastDomClickAt = 0;
 
@@ -376,6 +383,8 @@ export class SkillDockController {
       }
     }
     this.unlisteners = [];
+    this.countdownValueEls.clear();
+    this.liveProgressEls.clear();
     this.syncRustHitTest(false);
   }
 
@@ -400,6 +409,8 @@ export class SkillDockController {
       this.suppress.piano ||
       this.suppress.treat ||
       this.suppress.tailPicker ||
+      this.suppress.visitCoop ||
+      this.suppress.teaserWand ||
       this.suppress.peek ||
       this.suppress.privacy ||
       this.suppress.paused
@@ -767,10 +778,18 @@ export class SkillDockController {
         }
         if (this.isTauriFn() && !enabledMap.has(slot.skillId)) continue;
         if (!isSkillPinnedToDock(slot.skillId)) continue;
-        const displayValue =
-          typeof slot.countdownTo === 'number' && slot.countdownTo > 0
-            ? formatDockCountdown(Math.max(0, slot.countdownTo - Date.now()))
-            : slot.valueText;
+        const now = Date.now();
+        let displayValue = slot.valueText;
+        let displayProgress = slot.progress;
+        if (slot.liveRate) {
+          const live = evaluateDockLiveRate(slot.liveRate, now);
+          displayValue = live.text;
+          if (typeof live.progress === 'number') {
+            displayProgress = live.progress;
+          }
+        } else if (typeof slot.countdownTo === 'number' && slot.countdownTo > 0) {
+          displayValue = formatDockCountdown(Math.max(0, slot.countdownTo - now));
+        }
         chips.push({
           id: slot.skillId,
           accent: slot.accent,
@@ -778,7 +797,7 @@ export class SkillDockController {
           unitText: slot.unitText,
           badgeText: slot.badgeText,
           tooltip: slot.tooltip,
-          progress: slot.progress,
+          progress: displayProgress,
           quickAction: slot.quickAction,
           onClick: () => this.openSkill(slot.skillId),
           onQuickAction: slot.quickAction ? () => void this.triggerQuickAction(slot.skillId) : undefined,
@@ -835,6 +854,15 @@ export class SkillDockController {
     this.applyPlacement(true);
   }
 
+  public setPeekEdge(edge: 'none' | 'left' | 'right'): void {
+    if (this.peekEdge === edge) return;
+    this.peekEdge = edge;
+    if (edge !== 'none' && this.dragActive) {
+      this.endDragState(false);
+    }
+    this.applyPlacement(true);
+  }
+
   public syncHitRect(): void {
     if (this.disposed || !this.isTauriFn()) return;
     if (!this.rootEl || this.rootEl.classList.contains('hidden')) {
@@ -864,12 +892,15 @@ export class SkillDockController {
   private applyPlacement(notifyHost: boolean): void {
     if (!this.rootEl || this.disposed) return;
     const mode = this.placement.mode;
-    const mountInOverhead = mode === 'top' && Boolean(this.overheadStackEl);
+    // During screen edge-peek (no bottom keyboard visible), ride cleanly at Order 0 inside `#overhead-stack`
+    // aligned to the peeking edge without mutating the user's saved placement preference.
+    const mountInOverhead = (mode === 'top' || this.peekEdge !== 'none') && Boolean(this.overheadStackEl);
     const targetParent = mountInOverhead ? this.overheadStackEl : this.petStageEl;
     if (targetParent && this.rootEl.parentElement !== targetParent) {
       targetParent.appendChild(this.rootEl);
     }
     this.rootEl.dataset.placement = mountInOverhead ? 'top' : mode;
+    this.rootEl.dataset.peek = this.peekEdge;
     if (mode === 'custom' && !mountInOverhead) {
       this.rootEl.style.left = `${(this.placement.rx * 100).toFixed(2)}%`;
       this.rootEl.style.top = `${(this.placement.ry * 100).toFixed(2)}%`;
@@ -884,7 +915,7 @@ export class SkillDockController {
   }
 
   private handleTrayPointerDown(ev: PointerEvent): void {
-    if (ev.button !== 0 || !this.rootEl || this.disposed) return;
+    if (ev.button !== 0 || !this.rootEl || this.disposed || this.peekEdge !== 'none') return;
     this.dragPointerId = ev.pointerId;
     this.dragStartX = ev.clientX;
     this.dragStartY = ev.clientY;
@@ -1010,9 +1041,16 @@ export class SkillDockController {
       ? new Set(this.installedSkills.filter((s) => s.enabled).map((s) => s.id))
       : null;
     for (const slot of Object.values(this.customSlots)) {
-      if (typeof slot.countdownTo !== 'number' || slot.countdownTo <= 0) continue;
       if (enabledSet && !enabledSet.has(slot.skillId)) continue;
-      return true;
+      if (typeof slot.countdownTo === 'number' && slot.countdownTo > 0) return true;
+      if (
+        slot.liveRate &&
+        (slot.liveRate.ratePerSec !== 0 ||
+          (slot.liveRate.progressRatePerSec ?? 0) !== 0 ||
+          typeof slot.liveRate.endAt === 'number')
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -1026,12 +1064,93 @@ export class SkillDockController {
     this.countdownTimer = window.setInterval(() => {
       this.tickCountdowns();
     }, 500);
+    const now = Date.now();
+    for (const slot of Object.values(this.customSlots)) {
+      const expiryAt =
+        typeof slot.liveRate?.endAt === 'number'
+          ? slot.liveRate.endAt
+          : typeof slot.countdownTo === 'number' && slot.countdownTo > 0
+            ? slot.countdownTo
+            : undefined;
+      if (expiryAt && now >= expiryAt) {
+        queueMicrotask(() => this.tickCountdowns());
+        break;
+      }
+    }
   }
 
   private stopCountdownTicker(): void {
     if (this.countdownTimer !== null) {
       window.clearInterval(this.countdownTimer);
       this.countdownTimer = null;
+    }
+  }
+
+  private settleExpiredSlot(
+    initialSlot: PersistedCustomDockSlot,
+    now: number,
+    bubblesToEmit: Array<{ skillId: string; bubble: PersistedDockFinishBubble }>,
+  ): void {
+    let current: PersistedCustomDockSlot = initialSlot;
+    for (let hop = 0; hop < 8; hop += 1) {
+      const expiryAt =
+        typeof current.liveRate?.endAt === 'number'
+          ? current.liveRate.endAt
+          : typeof current.countdownTo === 'number' && current.countdownTo > 0
+            ? current.countdownTo
+            : undefined;
+      if (!expiryAt || now < expiryAt) break;
+
+      const isFreshExpiry = now - expiryAt <= 60_000;
+      if (isFreshExpiry && current.onFinishBubble && !this.suppress.privacy && !this.suppress.paused) {
+        bubblesToEmit.push({ skillId: current.skillId, bubble: current.onFinishBubble });
+      }
+
+      if (current.onFinishNext) {
+        const nxt = current.onFinishNext;
+        const nextLiveEval = nxt.liveRate ? evaluateDockLiveRate(nxt.liveRate, now) : null;
+        const promoted: PersistedCustomDockSlot = {
+          skillId: current.skillId,
+          accent: nxt.accent,
+          valueText: nextLiveEval
+            ? nextLiveEval.text
+            : nxt.countdownTo
+              ? formatDockCountdown(Math.max(0, nxt.countdownTo - now))
+              : nxt.valueText,
+          unitText: nxt.unitText,
+          badgeText: nxt.badgeText,
+          tooltip: nxt.tooltip,
+          progress: nextLiveEval?.progress ?? nxt.progress,
+          quickAction: nxt.quickAction,
+          countdownTo: nxt.countdownTo,
+          liveRate: nxt.liveRate,
+          onFinish: nxt.onFinish,
+          onFinishBubble: nxt.onFinishBubble,
+          onFinishNext: nxt.onFinishNext,
+          updatedAt: now,
+        };
+        this.customSlots = saveCustomSkillDockSlot(promoted);
+        current = promoted;
+        continue;
+      }
+
+      if (current.onFinish === 'keep') {
+        const finalEval = current.liveRate ? evaluateDockLiveRate(current.liveRate, expiryAt) : null;
+        this.customSlots = saveCustomSkillDockSlot({
+          skillId: current.skillId,
+          accent: current.accent,
+          valueText: finalEval ? finalEval.text : '00:00',
+          unitText: current.unitText,
+          badgeText: current.badgeText,
+          tooltip: current.tooltip,
+          progress: finalEval?.progress ?? current.progress,
+          quickAction: current.quickAction,
+          updatedAt: now,
+        });
+      } else {
+        this.customSlots = removeCustomSkillDockSlot(current.skillId);
+      }
+      break;
     }
   }
 
@@ -1046,8 +1165,32 @@ export class SkillDockController {
     const bubblesToEmit: Array<{ skillId: string; bubble: PersistedDockFinishBubble }> = [];
 
     for (const slot of Object.values(this.customSlots)) {
-      if (typeof slot.countdownTo !== 'number' || slot.countdownTo <= 0) continue;
       if (enabledSet && !enabledSet.has(slot.skillId)) continue;
+
+      if (slot.liveRate) {
+        if (typeof slot.liveRate.endAt === 'number' && now >= slot.liveRate.endAt) {
+          this.settleExpiredSlot(slot, now, bubblesToEmit);
+          needsRebuild = true;
+          continue;
+        }
+        const live = evaluateDockLiveRate(slot.liveRate, now);
+        const valEl = this.countdownValueEls.get(slot.skillId);
+        if (valEl && valEl.textContent !== live.text) {
+          valEl.textContent = live.text;
+          visualChanged = true;
+        }
+        if (typeof live.progress === 'number') {
+          const progEl = this.liveProgressEls.get(slot.skillId);
+          const nextWidth = `${(live.progress * 100).toFixed(1)}%`;
+          if (progEl && progEl.style.width !== nextWidth) {
+            progEl.style.width = nextWidth;
+            visualChanged = true;
+          }
+        }
+        continue;
+      }
+
+      if (typeof slot.countdownTo !== 'number' || slot.countdownTo <= 0) continue;
 
       const remainMs = slot.countdownTo - now;
       if (remainMs > 0) {
@@ -1060,56 +1203,7 @@ export class SkillDockController {
         continue;
       }
 
-      // Countdown reached 0: settle persisted slot first so it never double-fires
-      const isFreshExpiry = now - slot.countdownTo <= 60_000;
-      if (slot.onFinishNext) {
-        const nxt = slot.onFinishNext;
-        const nextStillLive = typeof nxt.countdownTo !== 'number' || nxt.countdownTo > now;
-        if (nextStillLive) {
-          this.customSlots = saveCustomSkillDockSlot({
-            skillId: slot.skillId,
-            accent: nxt.accent,
-            valueText: nxt.countdownTo ? formatDockCountdown(Math.max(0, nxt.countdownTo - now)) : nxt.valueText,
-            unitText: nxt.unitText,
-            badgeText: nxt.badgeText,
-            tooltip: nxt.tooltip,
-            progress: nxt.progress,
-            quickAction: nxt.quickAction,
-            countdownTo: nxt.countdownTo,
-            onFinish: nxt.onFinish,
-            onFinishBubble: nxt.onFinishBubble,
-            updatedAt: now,
-          });
-        } else if (nxt.onFinish === 'keep') {
-          this.customSlots = saveCustomSkillDockSlot({
-            skillId: slot.skillId,
-            accent: nxt.accent,
-            valueText: '00:00',
-            unitText: nxt.unitText,
-            badgeText: nxt.badgeText,
-            tooltip: nxt.tooltip,
-            updatedAt: now,
-          });
-        } else {
-          this.customSlots = removeCustomSkillDockSlot(slot.skillId);
-        }
-      } else if (slot.onFinish === 'keep') {
-        this.customSlots = saveCustomSkillDockSlot({
-          skillId: slot.skillId,
-          accent: slot.accent,
-          valueText: '00:00',
-          unitText: slot.unitText,
-          badgeText: slot.badgeText,
-          tooltip: slot.tooltip,
-          updatedAt: now,
-        });
-      } else {
-        this.customSlots = removeCustomSkillDockSlot(slot.skillId);
-      }
-
-      if (isFreshExpiry && slot.onFinishBubble && !this.suppress.privacy && !this.suppress.paused) {
-        bubblesToEmit.push({ skillId: slot.skillId, bubble: slot.onFinishBubble });
-      }
+      this.settleExpiredSlot(slot, now, bubblesToEmit);
       needsRebuild = true;
     }
 
@@ -1135,6 +1229,7 @@ export class SkillDockController {
     if (!shouldShow) {
       this.rootEl.classList.add('hidden');
       this.countdownValueEls.clear();
+      this.liveProgressEls.clear();
       this.syncRustHitTest(false);
       this.syncCountdownTicker();
       return;
@@ -1162,6 +1257,7 @@ export class SkillDockController {
     this.dailyValueEl = null;
     this.dailyChipEl = null;
     this.countdownValueEls.clear();
+    this.liveProgressEls.clear();
 
     const tray = document.createElement('div');
     tray.className = 'skill-dock-tray' + (chips.length > 1 ? ' is-multi' : '');
@@ -1216,6 +1312,7 @@ export class SkillDockController {
         btn.appendChild(badge);
       }
 
+      let progressEl: HTMLSpanElement | null = null;
       if (typeof chip.progress === 'number' && Number.isFinite(chip.progress)) {
         const pct = Math.max(0, Math.min(100, chip.progress * 100));
         const bar = document.createElement('span');
@@ -1223,6 +1320,7 @@ export class SkillDockController {
         bar.setAttribute('aria-hidden', 'true');
         bar.style.width = `${pct.toFixed(1)}%`;
         btn.appendChild(bar);
+        progressEl = bar;
       }
 
       btn.addEventListener('click', (ev) => {
@@ -1240,8 +1338,14 @@ export class SkillDockController {
         this.dailyValueEl = val;
       } else {
         const custom = this.customSlots[chip.id];
-        if (custom && typeof custom.countdownTo === 'number' && custom.countdownTo > 0) {
+        if (
+          custom &&
+          ((typeof custom.countdownTo === 'number' && custom.countdownTo > 0) || Boolean(custom.liveRate))
+        ) {
           this.countdownValueEls.set(chip.id, val);
+          if (progressEl && custom.liveRate) {
+            this.liveProgressEls.set(chip.id, progressEl);
+          }
         }
       }
 
@@ -1270,7 +1374,8 @@ export class SkillDockController {
       }
     });
 
-    this.rootEl.replaceChildren(tray);
+    this.rootEl.textContent = '';
+    this.rootEl.appendChild(tray);
     if (!this.dragActive) {
       this.applyPlacement(false);
     }
