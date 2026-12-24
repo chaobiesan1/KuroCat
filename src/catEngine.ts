@@ -2531,11 +2531,23 @@ export class KuroCatEngine {
   private hasPointerPosition = false;
   private cursorOverCat = false;
   // One shared clock keeps both forepaws together through each pounce.
-  private cursorSwat: { beats: 1 | 2 | 3; start: number; x: number; y: number; anchorX: number; anchorY: number; sampleAt: number } | null = null;
+  private cursorSwat: { beats: 1 | 2 | 3; start: number; x: number; y: number; anchorX: number; anchorY: number; sampleAt: number; tail?: boolean } | null = null;
   private readonly swatPeriodMs = 1000 / 3;
   private readonly swatRepeatStartMs = 235;
   private readonly swatRepeatPeriodMs = 145;
   private pendingSwat: { at: number; stationary: boolean } | null = null;
+  // Lying awake with nothing to do, the cat may hunt its own tail: the tip wanders, the paws pounce.
+  private tailPlay: { phase: 'tease' | 'grab'; until: number; rounds: number; miss: boolean; seed: number } | null = null;
+  private tailPlayBlend = 0;
+  /** Where the tip is on its arc: 0 in front of the belly, 0.5 beside the rump, 1 above the back. */
+  private tailPlayT = 0.5;
+  private tailPlayGoal = 0.5;
+  private tailPlayTug = 0;
+  private tailPlayShift = 0;
+  private tailPlayShiftGoal = 0;
+  private nextTailPlayAt = 0;
+  /** After a walk: when to start playing instead of dropping off to sleep (0 = not this time). */
+  private tailPlayDueAt = 0;
   private swattedThisVisit = false;
   private eyeLookX = 0;
   private eyeLookY = 0;
@@ -2702,6 +2714,8 @@ export class KuroCatEngine {
   private forcedSleepPose: SleepPoseKind | null = null;
   private sleepPoseMoving = false;
   private prone = 0;
+  private sleepRestingFrom = -1;
+  private sleepCheckAt = 0;
   private curlWeight = 0;
   private sideWeight = 0;
   private earLeft = 0;
@@ -3477,6 +3491,8 @@ export class KuroCatEngine {
       this.tailYowlAmount > 0.02 ||
       (this.cursorSwat !== null && now - this.cursorSwat.start < this.swatDuration(this.cursorSwat.beats)) ||
       this.tailMotion.isMoving ||
+      this.tailPlay !== null ||
+      this.tailPlayBlend > 0.02 ||
       (is2dCat && !this.asleep && now < this.earStart + this.earDuration) ||
       (this.prone > 0.01 && this.prone < 0.99) ||
       this.wakeRoutineActive ||
@@ -4447,6 +4463,7 @@ export class KuroCatEngine {
   private roamSetPhase(phase: RoamPhase, now: number): void {
     this.roamPhase = phase;
     this.roamPhaseAt = now;
+    if (phase === 'away') this.tailPlayDueAt = Math.random() < 0.4 ? now + 1800 + Math.random() * 1500 : 0;
   }
 
   /** Logical units per CSS px are not fixed: the pet can be scaled, so measure the live mapping. */
@@ -5229,7 +5246,7 @@ export class KuroCatEngine {
     this.tabletTargetPenY = (Math.max(0, Math.min(1, ny)) - 0.5) * 2 * dir;
     this.lastMouseMoveAt = now;
 
-    if (!this.cursorSwat && !this.wakeRoutineActive) this.leftPaw.mode = 'mouse';
+    if (!this.cursorSwat && !this.tailPlay && !this.wakeRoutineActive) this.leftPaw.mode = 'mouse';
     this.leftPaw.lastActiveAt = now;
   }
 
@@ -5447,6 +5464,130 @@ export class KuroCatEngine {
       Math.abs(keyboard.x) <= this.kbWidth * this.deskWidthScale(keyboard.y) / 2;
   }
 
+  /** Tail curve while playing. It sweeps round the outside of the rump, never through the body. */
+  private tailPlayPose(): { x1: number; y1: number; x2: number; y2: number; x: number; y: number } {
+    const rag = this.customSkin ? this.customSkin.tailStyle === 'plume' : this.catBreed === 'ragdoll';
+    // The plume tail is thicker and starts lower, so it lies a little further out on the desk.
+    const front = rag ? [106, -17, 110, 14, 64, 5] : [112, -30, 114, 3, 62, -5];
+    const beside = [108, -24, 128, -14, 124, -44];
+    const above = [121, -38, 128, -92, 78, -111];
+    const t = this.tailPlayT;
+    const [a, b, u] = t < 0.5 ? [front, beside, t * 2] : [beside, above, t * 2 - 1];
+    const at = (i: number) => a[i] + (b[i] - a[i]) * u;
+    // The tip never keeps quite still; held down, it only tugs a little.
+    const now = performance.now() / 1000;
+    const seed = this.tailPlay?.seed ?? 0;
+    const free = 1 - this.tailPlayTug;
+    const wx = (7 * Math.sin(now * 5.3 + seed) + 4 * Math.sin(now * 8.9 + seed * 2)) * free + 2.2 * Math.sin(now * 17) * this.tailPlayTug;
+    const wy = (6 * Math.sin(now * 6.7 + seed * 3)) * free * (t < 0.25 ? 0.3 : 1) + 1.4 * Math.sin(now * 13) * this.tailPlayTug;
+    const x = this.catCenterX, y = this.catBaseY;
+    // Never longer than the resting tail, and never further left than just past the head's right side.
+    const root = { x: rag ? 67 : 75, y: rag ? -19 : -31 };
+    const p = [root.x, root.y, at(0), at(1), at(2) + wx * 0.4, at(3) + wy * 0.4, at(4) + wx + this.tailPlayShift, at(5) + wy];
+    let length = 0;
+    let px = p[0], py = p[1];
+    for (let i = 1; i <= 10; i++) {
+      const v = i / 10, m = 1 - v;
+      const c = (o: number) => m * m * m * p[o] + 3 * m * m * v * p[2 + o] + 3 * m * v * v * p[4 + o] + v * v * v * p[6 + o];
+      length += Math.hypot(c(0) - px, c(1) - py);
+      px = c(0);
+      py = c(1);
+    }
+    const k = Math.min(1, 96 / length);
+    const fx = (v: number) => x + root.x + (v - root.x) * k;
+    const fy = (v: number) => y + root.y + (v - root.y) * k;
+    return { x1: fx(p[2]), y1: fy(p[3]), x2: fx(p[4]), y2: fy(p[5]), x: Math.max(x + 30, fx(p[6])), y: fy(p[7]) };
+  }
+
+  private startTailPlay(now: number): void {
+    this.idleAct = null;
+    this.nextIdleActAt = now + 11000 + Math.random() * 5000;
+    this.nextTailPlayAt = now + 40000 + Math.random() * 50000;
+    this.tailPlay = { phase: 'tease', until: now + 900 + Math.random() * 700, rounds: 3 + Math.floor(Math.random() * 3), miss: false, seed: Math.random() * 6 };
+    this.tailPlayT = 0.5;
+    this.nextTailPlayGoal();
+    this.earTwitchLeft = this.earTwitchRight = 1;
+    this.wakeAction(now);
+  }
+
+  /**
+   * Flick the tip somewhere clearly different, in front or up behind the back. It only passes
+   * the far side of the rump: catching it there would take an endless arm.
+   */
+  private nextTailPlayGoal(): void {
+    const from = this.tailPlayGoal;
+    for (let i = 0; i < 6; i++) {
+      this.tailPlayGoal = Math.random() < 0.5 ? Math.random() * 0.12 : 0.86 + Math.random() * 0.14;
+      if (Math.abs(this.tailPlayGoal - from) > 0.12) break;
+    }
+    this.tailPlayShiftGoal = Math.random() * 24 - 14;
+  }
+
+  private stopTailPlay(): void {
+    if (this.cursorSwat?.tail) this.cursorSwat = null;
+    this.tailPlay = null;
+  }
+
+  private updateTailPlay(dt: number, now: number): void {
+    if (this.roamPhase !== 'away') this.tailPlayDueAt = 0;
+    if (this.tailPlayDueAt && now >= this.tailPlayDueAt) {
+      this.tailPlayDueAt = 0;
+      if (this.canTailPlay(now)) this.startTailPlay(now);
+    }
+    const play = this.tailPlay;
+    if (play && (!this.canTailPlay(now) || (this.cursorSwat && !this.cursorSwat.tail) || (play.phase === 'grab' && !this.cursorSwat))) {
+      this.stopTailPlay();
+    } else if (play) {
+      if (this.leftPaw.mode === 'mouse') this.leftPaw.mode = 'idle';
+      const tip = this.tailPlayPose();
+      if (play.phase === 'tease' && now >= play.until) {
+        play.phase = 'grab';
+        play.miss = play.rounds > 1 && Math.random() < 0.28;
+        const beats = Math.random() < 0.5 ? 1 : 2;
+        play.until = now + this.swatDuration(beats) + (play.miss ? 180 : 450 + Math.random() * 700);
+        this.cursorSwat = { beats, start: now, x: tip.x, y: tip.y, anchorX: tip.x, anchorY: tip.y, sampleAt: now, tail: true };
+      } else if (play.phase === 'grab' && this.cursorSwat) {
+        const closed = now - this.cursorSwat.start >= 0.45 * this.swatPeriodMs;
+        if (play.miss) {
+          // Whisked away just before the paws meet.
+          if (closed && this.tailPlayTug === 0) {
+            this.nextTailPlayGoal();
+            this.tailPlayTug = 0.001;
+          }
+        } else {
+          this.cursorSwat.x = tip.x;
+          this.cursorSwat.y = tip.y;
+          if (closed) {
+            this.tailPlayGoal = this.tailPlayT;
+            this.tailPlayShiftGoal = this.tailPlayShift;
+            this.tailPlayTug = Math.min(1, this.tailPlayTug + dt * 14);
+          }
+        }
+        if (now >= play.until) {
+          this.cursorSwat = null;
+          if (--play.rounds <= 0) this.tailPlay = null;
+          else {
+            if (!play.miss) this.nextTailPlayGoal();
+            play.phase = 'tease';
+            play.until = now + 650 + Math.random() * 1000;
+          }
+        }
+      }
+    }
+    if (this.tailPlay?.phase !== 'grab') this.tailPlayTug = Math.max(0, this.tailPlayTug - dt * 10);
+    this.tailPlayBlend += ((this.tailPlay ? 1 : 0) - this.tailPlayBlend) * (1 - Math.exp(-5 * dt));
+    if (!this.tailPlay && this.tailPlayBlend < 0.003) this.tailPlayBlend = 0;
+    // Let go in front of the belly: swing round the outside before settling back.
+    const goal = this.tailPlay ? this.tailPlayGoal : 0.5;
+    this.tailPlayShift += ((this.tailPlay ? this.tailPlayShiftGoal : 0) - this.tailPlayShift) * (1 - Math.exp(-7 * dt));
+    this.tailPlayT += (goal - this.tailPlayT) * (1 - Math.exp(-(this.tailPlay ? 7 : 11) * dt));
+  }
+
+  private canTailPlay(now: number): boolean {
+    return this.prone > 0.7 && !this.customSkin?.tailHidden && !this.idleAct && this.canSwat(now) &&
+      (this.roamPhase === 'off' || this.roamPhase === 'away');
+  }
+
   private swatDuration(beats: 1 | 2 | 3): number {
     return beats === 1 ? this.swatPeriodMs : this.swatRepeatStartMs + (beats - 1) * this.swatRepeatPeriodMs;
   }
@@ -5460,6 +5601,11 @@ export class KuroCatEngine {
 
   private trackSwatTarget(x: number, y: number, now: number, stationary = false): void {
     // Desktop cursor samples are already normalized to the scaled 2D stage.
+    if (this.tailPlay) {
+      // A real target close by beats the tail; a cursor passing elsewhere does not disturb the game.
+      if (!this.inSwatRange(x, y)) return;
+      this.stopTailPlay();
+    }
     const swat = this.cursorSwat;
     if (!this.inSwatRange(x, y) || !this.canSwat(now)) {
       if (swat) {
@@ -5534,7 +5680,7 @@ export class KuroCatEngine {
     }
     if (!hasPointerPosition) {
       this.swattedThisVisit = false;
-      this.cursorSwat = null;
+      if (!this.cursorSwat?.tail) this.cursorSwat = null;
       this.pendingSwat = null;
     } else if (cursorDelta > 0) {
       const x = relX * this.logicalW, y = relY * this.logicalH;
@@ -5871,6 +6017,7 @@ export class KuroCatEngine {
         this.trackSwatTarget(this.cursorRelX * this.logicalW, this.cursorRelY * this.logicalH, now, stationary);
       }
     }
+    this.updateTailPlay(dt, now);
     if (this.cursorSwat && (!this.canSwat(now) || this.idleAct)) {
       this.cursorSwat = null;
       if (this.mouseVisible && now - this.lastMouseMoveAt < 2200 && !isTypingRecently &&
@@ -6028,13 +6175,15 @@ export class KuroCatEngine {
     // Interactive "喂猫条" (Churu squeeze-tube treat) 2D state machine
     this.updateTreatState2D(dt, now);
 
-    const sleepAfterMs = this.embedded ? 20_000 : 28_000;
+    const sleepAfterMs = this.embedded ? 20_000 : 90_000;
     if (this.cursorSwat && !this.keepsRestingOnMouse()) this.lastInputAt = now;
     const idleMs = now - this.lastInputAt;
     const roamUp = this.roamPhase !== 'off' && this.roamPhase !== 'away';
     const blockingSleep =
       roamUp ||
       this.cursorSwat !== null ||
+      this.tailPlay !== null ||
+      this.tailPlayDueAt > 0 ||
       this.agentThinking ||
       scruffWanted ||
       dizzyActive ||
@@ -6045,8 +6194,18 @@ export class KuroCatEngine {
       this.petEnergy >= 0.15 ||
       (this.pad.enabled && this.pad.points.length > 0) ||
       (this.idleAct !== null && ['doze', 'yawn', 'stretch', 'groom', 'knead'].includes(this.idleAct.kind));
-    const sleepIdleMs = now - Math.max(this.lastInputAt, this.lastRestPointerAt);
-    if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && sleepIdleMs > sleepAfterMs) {
+    const restingFrom = Math.max(this.lastInputAt, this.lastRestPointerAt, this.roamPhase === 'away' ? this.roamPhaseAt : 0);
+    if (restingFrom !== this.sleepRestingFrom) {
+      this.sleepRestingFrom = restingFrom;
+      this.sleepCheckAt = restingFrom + sleepAfterMs;
+    }
+    // Once rested long enough the cat may fall asleep, or just lie there for another while.
+    let fallsAsleep = false;
+    if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && now > this.sleepCheckAt) {
+      fallsAsleep = this.embedded || Math.random() < 0.35;
+      this.sleepCheckAt = now + 60_000;
+    }
+    if (fallsAsleep) {
       this.asleep = true;
       this.isCross = false;
       this.idleAct = null;
@@ -6345,6 +6504,7 @@ export class KuroCatEngine {
       !this.agentThinking &&
       !this.idleAct &&
       !this.cursorSwat &&
+      !this.tailPlay &&
       !roamUp &&
       !this.asleep &&
       !this.privacyMode &&
@@ -6379,9 +6539,11 @@ export class KuroCatEngine {
         this.idleAct = { kind: 'yawn', t0: now, dur: 2500, side: Math.random() < 0.5 ? -1 : 1 };
         this.nextIdleActAt = now + 4200;
         this.wakeAmbient(now);
+      } else if (now >= this.nextIdleActAt && now >= this.nextTailPlayAt && Math.random() < 0.38 && this.canTailPlay(now)) {
+        this.startTailPlay(now);
       } else if (now >= this.nextIdleActAt && idleMs > 2600) {
         const pool: IdleFidget['kind'][] =
-          this.prone > 0.7 && idleMs < sleepAfterMs - 3500
+          this.prone > 0.7 && now < this.sleepCheckAt - 3500
             ? ['groom', 'groom', 'groom', 'slowBlink', 'look', 'ear', 'tail']
             : idleMs > 7500 && this.prone < 0.1
               ? ['tilt', 'ear', 'slowBlink', 'look', 'tail', 'groom', 'groom', 'stretch', 'knead', 'yawn']
@@ -6652,8 +6814,9 @@ export class KuroCatEngine {
 
     // Measured spine-shear lean via 240Hz spring (1.9 Hz -> organic weighty follow-through!)
     let targetLean = 0;
-    if (this.cursorSwat) {
-      targetLean = Math.tanh((this.cursorSwat.x - this.catCenterX) / 90) * 0.60;
+    const prey = this.cursorSwat ?? (this.tailPlay ? this.tailPlayPose() : null);
+    if (prey) {
+      targetLean = Math.tanh((prey.x - this.catCenterX) / 90) * 0.60;
     } else if (!peekWanted && this.leftPaw.mode === 'mouse') {
       const mouseSweepBias = (this.mouseOffsetX / 18) * 0.22;
       targetLean = this.rightPaw.mode === 'poke'
@@ -6697,10 +6860,10 @@ export class KuroCatEngine {
       }
     }
 
-    if (this.cursorSwat) {
+    if (prey) {
       const head = this.spinePoint(0.24, 0);
-      gx = Math.tanh((this.cursorSwat.x - head.x) / 60);
-      gy = Math.tanh((this.cursorSwat.y - head.y) / 65);
+      gx = Math.tanh((prey.x - head.x) / 60);
+      gy = Math.tanh((prey.y - head.y) / 65);
     }
 
     const wakeElapsed = (now - this.wakeAt) / 1000;
@@ -8150,6 +8313,11 @@ export class KuroCatEngine {
       if (!fishingRc && this.treatPopScale > 0.01 && peekP < 0.35) {
         this.drawTreatStick2D(ctx);
       }
+      if (this.tailPlayBlend > 0.05 && this.tailPlayT < 0.42 && this.prone > 0.5 && peekP < 0.05 && !fishingRc) {
+        ctx.save();
+        this.drawTail(ctx, true);
+        ctx.restore();
+      }
       this.drawPaw(ctx, this.leftPaw, breath);
       this.drawPaw(ctx, this.rightPaw, breath);
       if (this.wrappedTail && this.curlWeight > 0.01 && !this.customSkin?.tailHidden && peekP < 0.25) {
@@ -8510,7 +8678,7 @@ export class KuroCatEngine {
     }
   }
 
-  private drawTail(ctx: CanvasRenderingContext2D): void {
+  private drawTail(ctx: CanvasRenderingContext2D, front = false): void {
     if (this.customSkin?.tailHidden) {
       this.liveTailCurvePts = [];
       return;
@@ -8553,6 +8721,7 @@ export class KuroCatEngine {
         (1 - clamp01(this.tailRecoil)) *
         (1 - clamp01(this.stretchAmount)) *
         (1 - clamp01(this.catTail.reach)) *
+        (1 - clamp01(this.tailPlayBlend)) *
         (this.privacyMode ? 0 : 1);
       this.tailMotion.update(now, gate);
       const shape = this.tailMotion.shape();
@@ -8573,6 +8742,17 @@ export class KuroCatEngine {
       restCp2Y += m2.y;
       restEndX += m3.x;
       restEndY += m3.y;
+    }
+
+    if (this.tailPlayBlend > 0) {
+      const b = this.tailPlayBlend;
+      const pose = this.tailPlayPose();
+      restCp1X += (pose.x1 - restCp1X) * b;
+      restCp1Y += (pose.y1 - restCp1Y) * b;
+      restCp2X += (pose.x2 - restCp2X) * b;
+      restCp2Y += (pose.y2 - restCp2Y) * b;
+      restEndX += (pose.x - restEndX) * b;
+      restEndY += (pose.y - restEndY) * b;
     }
 
     // Sleepy cozy curl: tucks low and forward beside the cat's hip
@@ -8701,6 +8881,35 @@ export class KuroCatEngine {
       this.wrappedTail = path;
     }
 
+    if (front) {
+      // Over the body only the part past the bend shows; the root stays behind the rump.
+      const near = Math.max(0, Math.min(1, (0.42 - this.tailPlayT) / 0.22));
+      const clip = new Path2D();
+      clip.rect(this.catCenterX + 97, startY - 120, 160, 260);
+      const cx = this.catCenterX;
+      const cut = startY + (isPlumeTail ? 9 : 12);
+      clip.moveTo(cx - 160, cut - 14);
+      clip.lineTo(cx + 58, cut - 14);
+      clip.lineTo(cx + 70, cut);
+      clip.lineTo(cx + 97, cut);
+      clip.lineTo(cx + 97, cut + 120);
+      clip.lineTo(cx - 160, cut + 120);
+      clip.closePath();
+      ctx.clip(clip);
+      if (!isPlumeTail) {
+        ctx.save();
+        ctx.globalAlpha *= near;
+        ctx.lineCap = 'round';
+        ctx.lineWidth = 18.4;
+        ctx.strokeStyle = this.customSkin?.outlineColor || 'rgba(210,212,216,0.55)';
+        ctx.beginPath();
+        ctx.moveTo(startX, startY);
+        ctx.bezierCurveTo(cp1X, cp1Y, cp2X, cp2Y, endX, endY);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     // Cache live sampled points along the visible tail for pixel-exact tail-poke hit testing!
     this.liveTailCurvePts = [];
     for (const u of [0.22, 0.36, 0.50, 0.64, 0.78, 0.90, 1.0]) {
@@ -8714,6 +8923,16 @@ export class KuroCatEngine {
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+
+    // The plume outline crosses itself in a tight bend; fur underneath closes the gap.
+    if (isPlumeTail && this.tailPlayBlend > 0.05) {
+      ctx.strokeStyle = this.customSkin?.tailColor ?? '#8f7e72';
+      ctx.lineWidth = 13;
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.bezierCurveTo(cp1X, cp1Y, cp2X, cp2Y, endX, endY);
+      ctx.stroke();
+    }
 
     // Subtle tactile contact shadow directly on the keycap when the tail pats down!
     if (smoothR > 0.35) {
