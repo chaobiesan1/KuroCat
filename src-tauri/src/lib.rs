@@ -1080,12 +1080,14 @@ fn linux_keep_open_menu_above_pet(app: &AppHandle) {
 pub fn set_pet_visible(app: &AppHandle, visible: bool) {
     let hide_from_capture = {
         let state = app.state::<AppState>();
-        state.settings.lock().unwrap().hide_from_capture
+        let v = state.settings.lock().unwrap().hide_from_capture;
+        v
     };
     #[cfg(windows)]
     let on_top = {
         let state = app.state::<AppState>();
-        state.settings.lock().unwrap().always_on_top
+        let v = state.settings.lock().unwrap().always_on_top;
+        v
     };
     #[cfg(target_os = "macos")]
     let yield_on_fullscreen = {
