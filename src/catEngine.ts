@@ -343,7 +343,7 @@ export interface RoamHost {
 type RoamPhase = 'off' | 'rise' | 'walk' | 'pause' | 'pounce' | 'settle' | 'away' | 'wake' | 'leave' | 'run' | 'arrive';
 
 /** Length of the lick-and-wipe wash done lying down. */
-const LOAF_WASH_MS = 6650;
+const LOAF_WASH_MS = 7350;
 
 export class KuroCatEngine {
   private canvas: HTMLCanvasElement;
@@ -4130,31 +4130,66 @@ export class KuroCatEngine {
   }
 
   /**
-   * Washing while lying down: three licks, two wipes, one more lick, a last wipe, then tuck the paw.
-   * x (outward) and y are the paw relative to the head centre; press is how firmly it rubs.
+   * One face wipe, u 0..1: up round the cheek, then sideways across the closed eye to the bridge of
+   * the nose and down the muzzle. A high wipe starts behind the ear and folds it on the way.
+   * x (outward) and y are the paw relative to the head centre; roll tips the head towards the paw.
    */
-  private loafWash(ms: number): { lick: number; press: number; ear: number; x: number; y: number } {
-    const ease = (u: number) => u * u * (3 - 2 * u);
-    const lickAt = [600, 1240, 1880, 4560];
-    const wipeAt = [2560, 3540, 5240];
-    const wipeMs = 960;
+  private faceWipe(
+    u: number,
+    high: boolean,
+    mouthX: number,
+    mouthY: number,
+  ): { press: number; ear: number; roll: number; x: number; y: number } {
+    const ease = (t: number) => t * t * (3 - 2 * t);
+    const top = high ? { x: 43, y: -35 } : { x: 46, y: -13 };
+    if (u < 0.34) {
+      const v = ease(Math.max(0, u) / 0.34);
+      const bow = Math.sin(v * Math.PI) * 9;
+      return {
+        press: v * 0.4,
+        ear: high ? v * v : 0,
+        roll: v,
+        x: mouthX + (top.x - mouthX) * v + bow,
+        y: mouthY + (top.y - mouthY) * v,
+      };
+    }
+    const v = ease(Math.min(1, (u - 0.34) / 0.66));
+    const path = [
+      top,
+      high ? { x: 39, y: -20 } : { x: 37, y: -13 },
+      { x: 22, y: -9 },
+      { x: 5, y: -1 },
+      { x: 5, y: 18 },
+      { x: mouthX, y: mouthY },
+    ];
+    const at = v * (path.length - 1);
+    const k = Math.min(path.length - 2, Math.floor(at));
+    const f = at - k;
+    const a = path[Math.max(0, k - 1)], b = path[k], c = path[k + 1], d = path[Math.min(path.length - 1, k + 2)];
+    const curve = (p0: number, p1: number, p2: number, p3: number) =>
+      0.5 * (2 * p1 + (p2 - p0) * f + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f * f + (3 * p1 - p0 - 3 * p2 + p3) * f * f * f);
+    return {
+      press: 0.4 * (1 - v) + 0.8 * Math.sin(v * Math.PI),
+      ear: high ? Math.max(0, 1 - v * 3) : 0,
+      // The head rolls away as the paw is pulled across the eye.
+      roll: Math.cos(v * Math.PI) * (1 - v * v),
+      x: curve(a.x, b.x, c.x, d.x),
+      y: curve(a.y, b.y, c.y, d.y),
+    };
+  }
+
+  /** Washing while lying down: three licks, a low and a high wipe, one more lick, a last high wipe, then tuck the paw. */
+  private loafWash(ms: number): { lick: number; press: number; ear: number; roll: number; x: number; y: number } {
+    const lickAt = [600, 1240, 1880, 5000];
+    const wipeAt = [2560, 3760, 5680];
+    const wipeMs = 1200;
     let lick = 0;
     for (const at of lickAt) if (ms > at && ms < at + 620) lick = Math.sin((Math.PI * (ms - at)) / 620) ** 2;
-    const mouth = { x: 16 - lick * 3, y: 32 - lick * 2 };
     for (const at of wipeAt) {
       const u = (ms - at) / wipeMs;
-      if (u <= 0 || u >= 1) continue;
-      if (u < 0.36) {
-        // Round the outside of the cheek, up behind the ear.
-        const v = ease(u / 0.36);
-        const bow = Math.sin(v * Math.PI) * 9;
-        return { lick: 0, press: v * 0.5, ear: v * v, x: 16 + 27 * v + bow, y: 32 - 66 * v };
-      }
-      // Drag it down over the ear, eye and cheek, back to the mouth.
-      const v = ease((u - 0.36) / 0.64);
-      return { lick: 0, press: 0.5 + 0.5 * Math.sin(v * Math.PI) - 0.5 * v, ear: Math.max(0, 1 - v * 2.2), x: 43 - 27 * v ** 1.25, y: -34 + 66 * v };
+      if (u > 0 && u < 1) return { lick: 0, ...this.faceWipe(u, at !== wipeAt[0], 16, 32) };
     }
-    return { lick, press: 0, ear: 0, ...mouth };
+    return { lick, press: 0, ear: 0, roll: 0, x: 16 - lick * 3, y: 32 - lick * 2 };
   }
 
   private startIdleVignette(kind: IdleFidget['kind'], dur: number, side: -1 | 1 = Math.random() < 0.5 ? -1 : 1): void {
@@ -4195,7 +4230,7 @@ export class KuroCatEngine {
 
   /** Interactive demo trigger: lick paw + wipe face & press ear ("舔爪洗脸")! */
   public triggerGroomDemo(): void {
-    this.startIdleVignette('groom', 3400);
+    this.startIdleVignette('groom', 4300);
   }
 
   /** Interactive demo trigger: rhythmic alternating paw kneading ("键盘踩奶")! */
@@ -6590,7 +6625,7 @@ export class KuroCatEngine {
           doze: 3500,
           yawn: 2500,
           stretch: 2700,
-          groom: 3400,
+          groom: 4300,
           knead: 3800,
           wave: 2350,
           cheer: 2400,
@@ -6674,7 +6709,7 @@ export class KuroCatEngine {
         targetGroomLick = wash.lick;
         groomHeadBob = wash.lick * 0.75 + wash.press * 0.6;
         // The head leans into the paw.
-        groomHeadTilt = act.side * (0.09 * targetGroom + 0.055 * wash.lick + 0.10 * wash.press);
+        groomHeadTilt = act.side * (0.09 * targetGroom + 0.055 * wash.lick + 0.11 * wash.roll);
         if (act.side < 0) targetEarPressL = wash.ear;
         else targetEarPressR = wash.ear;
       } else if (actU >= 0.12 && actU < 0.44) {
@@ -6688,10 +6723,11 @@ export class KuroCatEngine {
         // 2 sweeping face-wash wipes pressing the same-side ear softly down!
         const wp = ((actU - 0.44) / 0.40) * 2;
         const frac = wp % 1;
-        const earContact = Math.sin(smoothstep(0.18, 0.78, frac) * Math.PI);
+        const wipe = this.faceWipe(frac, wp >= 1, 14, 20);
+        const earContact = wipe.ear;
         if (act.side < 0) targetEarPressL = earContact;
         else targetEarPressR = earContact;
-        groomHeadTilt = act.side * (-0.10 + Math.sin(frac * Math.PI) * 0.18);
+        groomHeadTilt = act.side * (0.04 + 0.11 * wipe.roll);
       } else if (actU >= 0.84 && !this.groomSparkleSpawned) {
         this.groomSparkleSpawned = true;
         const headPt = this.spinePoint(0.24, 0);
@@ -7532,22 +7568,15 @@ export class KuroCatEngine {
           y: mouthY - lickBeat * 5.5,
         };
       } else {
-        // Phase 2: lift high over ear & wipe smoothly down across cheek twice!
+        // Phase 2: two wipes across the eye, the second from behind the ear.
         const wp = Math.min(1.999, ((actU - 0.44) / 0.40) * 2);
-        const frac = wp % 1;
-        if (frac < 0.35) {
-          const u = frac / 0.35;
-          paw.target = {
-            x: mouthX + sideSign * 26 * u,
-            y: mouthY - 52 * u,
-          };
-        } else {
-          const u = (frac - 0.35) / 0.65;
-          paw.target = {
-            x: headPt.x + sideSign * (42 - u * 16),
-            y: headPt.y - 34 + u * 50,
-          };
-        }
+        const wipe = this.faceWipe(actU < 0.84 ? wp % 1 : 1, wp >= 1, 14, 20);
+        const x = this.faceTurnX * 0.55 + sideSign * wipe.x;
+        const c = Math.cos(this.headTilt), s = Math.sin(this.headTilt);
+        paw.target = {
+          x: headPt.x + x * c - wipe.y * s,
+          y: headPt.y + x * s + wipe.y * c,
+        };
       }
     } else if (
       this.gamepadActive &&
@@ -13313,7 +13342,7 @@ export class KuroCatEngine {
           paw.mode !== 'mouse',
           false,
         );
-        if (paw.mode === 'groom' && this.idleAct?.loafGroom &&
+        if (paw.mode === 'groom' &&
             !this.customSkin && this.catBreed === 'black') {
           // Define the mitten against the black cheek or chest.
           ctx.save();
