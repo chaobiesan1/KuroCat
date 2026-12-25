@@ -13277,8 +13277,17 @@ fn probe_linux_nvidia_driver() -> bool {
 #[cfg(target_os = "linux")]
 fn probe_linux_kylin_or_software_gl() -> bool {
     use std::path::Path;
-    if Path::new("/etc/kylin-release").exists() {
+    if Path::new("/etc/kylin-release").exists() || Path::new("/etc/uos-release").exists() {
         return true;
+    }
+    if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
+        let lower = os_release.to_ascii_lowercase();
+        if ["kylin", "uos", "uniontech", "loongnix"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            return true;
+        }
     }
     if std::env::var("LIBGL_ALWAYS_SOFTWARE")
         .map(|v| !v.is_empty() && v != "0")
@@ -13286,27 +13295,44 @@ fn probe_linux_kylin_or_software_gl() -> bool {
     {
         return true;
     }
+    const DOMESTIC_GPU_DRIVERS: &[&str] = &[
+        "loonggpu", "gsgpu", "mwv206", "jm7200", "jm9100", "jmgpu", "mtgpu", "arise", "zx",
+        "hvgr", "maleoon", "kirin", "hisi", "mali", "bifrost", "valhall", "pvr",
+    ];
     const HW_MESA_DRIVERS: &[&str] = &[
         "amdgpu", "asahi", "etnaviv", "i915", "lima", "msm", "nouveau", "panfrost", "panthor",
         "radeon", "v3d", "xe",
     ];
-    let has_hw_mesa = std::fs::read_dir("/sys/class/drm")
-        .ok()
-        .map(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if !name.starts_with("card") || name.contains('-') {
-                    return false;
+    let mut has_domestic_gpu = false;
+    let mut has_hw_mesa = false;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            if let Some(drv) = std::fs::read_link(entry.path().join("device/driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            {
+                let lower = drv.trim().to_ascii_lowercase();
+                if DOMESTIC_GPU_DRIVERS
+                    .iter()
+                    .any(|&d| lower == d || lower.starts_with(d))
+                {
+                    has_domestic_gpu = true;
                 }
-                std::fs::read_link(entry.path().join("device/driver"))
-                    .ok()
-                    .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-                    .is_some_and(|drv| HW_MESA_DRIVERS.iter().any(|&hw| hw == drv))
-            })
-        })
-        .unwrap_or(false);
+                if HW_MESA_DRIVERS.iter().any(|&hw| hw == drv) {
+                    has_hw_mesa = true;
+                }
+            }
+        }
+    }
 
+    if has_domestic_gpu {
+        return true;
+    }
     if has_hw_mesa {
         return false;
     }
@@ -13398,16 +13424,33 @@ fn linux_configure_display_env() {
         std::env::set_var("GDK_BACKEND", "x11");
     }
 
+    let safe_webgl = kylin_or_software_gl || plan.disable_dmabuf || plan.force_shm;
+    if safe_webgl && std::env::var_os("KUROCAT_SAFE_WEBGL").is_none() {
+        std::env::set_var("KUROCAT_SAFE_WEBGL", "1");
+    }
+
     eprintln!(
-        "[kurocat] linux display: webkit={:?} nvidia={} kylin_or_vm={} force_shm={} disable_dmabuf={} nv_no_sync={} prefer_x11={}",
+        "[kurocat] linux display: webkit={:?} nvidia={} kylin_or_vm={} force_shm={} disable_dmabuf={} safe_webgl={} nv_no_sync={} prefer_x11={}",
         webkit_ver,
         nvidia_driver,
         kylin_or_software_gl,
         plan.force_shm,
         plan.disable_dmabuf,
+        safe_webgl,
         plan.disable_nv_explicit_sync,
         plan.prefer_x11
     );
+}
+
+#[cfg(target_os = "linux")]
+fn linux_safe_webgl_enabled() -> bool {
+    match std::env::var("KUROCAT_SAFE_WEBGL") {
+        Ok(v) => {
+            let low = v.trim().to_ascii_lowercase();
+            !low.is_empty() && low != "0" && low != "false" && low != "off"
+        }
+        Err(_) => false,
+    }
 }
 
 /// Installs a lightweight panic hook writing fatal crash context to `<app_data_dir>/crash.log`
@@ -13560,7 +13603,18 @@ pub fn run() {
     let banner_for_setup = update_banner_open.clone();
     let paused_for_setup = paused_guard.clone();
 
-    let run_result = tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    if linux_safe_webgl_enabled() {
+        builder = builder.plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("kuro-safe-webgl")
+                .js_init_script("window.__KUROCAT_SAFE_WEBGL__ = true;".to_string())
+                .build(),
+        );
+    }
+
+    let run_result = builder
         .manage(handover_stage::HandoverStage::default())
         .manage(bubble_headroom::BubbleHeadroom::default())
         .manage(AppState {
