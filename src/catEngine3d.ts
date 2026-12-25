@@ -7809,8 +7809,8 @@ export class KuroCatEngine3D {
     if (zone === 'tail') {
       this.triggerTailPokeDemo();
     } else if (zone === 'nose' || zone === 'head' || zone === 'chin') {
-      // Hover-rub handles petting/chin-scratch; direct click on face/head immediately triggers cross-eyed boop!
-      this.triggerBoopDemo();
+      // Hover-rub handles petting/chin-scratch; a click on the face gets the same reply as the collar tag.
+      this.callCatByName();
     } else if (zone === 'body') {
       this.wake('gentle');
       this.sSquash.kick(0.55);

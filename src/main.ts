@@ -52,6 +52,7 @@ import {
   type CatNameTagEntry,
   type CatNameTagMap,
 } from './catNameTag';
+import { NameTypingWatcher } from './nameTyping';
 import {
   getKeyboardLayout,
   isKeyboardLayoutId,
@@ -11290,6 +11291,8 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const nameTypingWatcher = new NameTypingWatcher();
+
   const fireCatTap = (clientX: number, clientY: number) => {
     const now = performance.now();
     if (now - lastCatTapAt < 140) return;
@@ -11454,6 +11457,12 @@ async function bootstrap(): Promise<void> {
           }
         } else {
           engine?.onKeyDown(p.vk, p.repeat);
+        }
+        if (privacyActive) {
+          nameTypingWatcher.reset();
+        } else if (!p.repeat) {
+          const cat = active3d && engine3d ? engine3d : engine;
+          if (cat && nameTypingWatcher.key(p.vk, cat.getNameTagConfig().name, performance.now())) cat.callCatByName();
         }
         if (!p.repeat && !privacyActive) {
           desktopVisit?.onLocalKeyPulse(p.vk);
