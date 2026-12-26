@@ -3081,7 +3081,6 @@ function syncUI(): void {
   const breedSwitched = lastSyncedTagBreed !== curBreedId;
   lastSyncedTagBreed = curBreedId;
 
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
   const isNaiwa = settings.catBreed === 'naiwa';
   // DaFeiYu is 2D-only and Naiwa is 3D-only — hide render mode switcher (and its divider) for both!
   document.getElementById('render-mode-row')?.classList.toggle('hidden', isNonCat);
@@ -3212,8 +3211,6 @@ function syncUI(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-hudmode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.hudmode === desktopHudMode);
   });
-  document.getElementById('eye-gaze-row')?.classList.toggle('hidden', isDafeiyu);
-  document.getElementById('eye-gaze-divider')?.classList.toggle('hidden', isDafeiyu);
   const gamepadRowEl = document.getElementById('gamepad-row');
   if (gamepadRowEl) {
     gamepadRowEl.classList.remove('hidden');
