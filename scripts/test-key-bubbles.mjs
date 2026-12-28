@@ -64,6 +64,7 @@ test('2D input handler passes the event label to its bubble', async () => {
   const engine = Object.assign(Object.create(KuroCatEngine.prototype), {
     keyboardLayout: '65',
     catBreed: 'dafeiyu',
+    roamPhase: 'off',
     showKeyBubbles: true,
     wakeCat: noop,
     keyAnims: new Map(),

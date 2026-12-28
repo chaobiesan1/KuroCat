@@ -1618,7 +1618,7 @@ pub fn load_dev_skill_from_dir(dir_path: &str) -> Result<InstalledSkillMeta, Str
     let min_client_version = manifest_val
         .get("minClientVersion")
         .and_then(|v| v.as_str())
-        .unwrap_or("5.2.7")
+        .unwrap_or("5.2.8")
         .to_string();
     let author = manifest_val
         .get("author")

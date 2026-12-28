@@ -1,0 +1,100 @@
+name: Desktop 2D builds (Windows + macOS)
+
+on:
+  push:
+    branches: ['build/desktop-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run tauri -- build --bundles nsis
+      - name: Collect packages
+        shell: pwsh
+        run: |
+          $ver = node -p "require('./package.json').version"
+          New-Item -ItemType Directory out | Out-Null
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw 'NSIS installer not found' }
+          Copy-Item $setup.FullName "out/KuroCat-$ver-2d-windows-x64-setup.exe"
+          Copy-Item "src-tauri/target/release/KuroCat.exe" "out/KuroCat-$ver-2d-windows-x64-portable.exe"
+          Get-ChildItem out | Get-FileHash | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KuroCat-Windows-x64
+          path: out/*
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm ci
+      - run: npm run tauri -- build --target universal-apple-darwin --bundles app
+      - name: Sign, package and verify
+        env:
+          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          DIR="src-tauri/target/universal-apple-darwin/release/bundle/macos"
+          APP="$DIR/KuroCat.app"
+          lipo "$APP/Contents/MacOS/KuroCat" -verify_arch x86_64 arm64
+          scripts/macos-codesign.sh sign "$APP"
+          REQ="$(scripts/macos-codesign.sh requirement "$APP")"
+          mkdir out
+          BASE="out/KuroCat-$VER-2d-macos-universal"
+          tar -czf "$BASE.app.tar.gz" -C "$DIR" KuroCat.app
+          scripts/macos-codesign.sh verify-artifact "$BASE.app.tar.gz" "$REQ"
+          STAGING="$(mktemp -d "$RUNNER_TEMP/kurocat-dmg.XXXXXX")"
+          ditto "$APP" "$STAGING/KuroCat.app"
+          ln -s /Applications "$STAGING/Applications"
+          for DELAY in 0 6 15; do
+            sleep "$DELAY"
+            if hdiutil create -volname KuroCat -srcfolder "$STAGING" -ov -format UDZO "$BASE.dmg" &&
+                scripts/macos-codesign.sh verify-artifact "$BASE.dmg" "$REQ"; then break; fi
+            rm -f -- "$BASE.dmg"
+          done
+          test -f "$BASE.dmg"
+          shasum -a 256 out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KuroCat-macOS-universal
+          path: out/*
+          if-no-files-found: error
+
+  draft-release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          tag_name: desktop-2d-v5.2.8
+          target_commitish: ${{ github.sha }}
+          name: KuroCat 5.2.8 2D (Windows + macOS)
+          files: out/*
